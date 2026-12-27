@@ -7,6 +7,11 @@ const ESSAY_SHEET_NAME = 'JAWABAN_ESSAY';
 const SOAL_BLUEPRINT_SHEET_NAME = 'PENGATURAN_SOAL_UJIAN';
 const ASSIGNMENT_UPLOAD_SHEET_NAME = 'UPLOAD_PENUGASAN';
 const ASSIGNMENT_FOLDER_NAME = 'Hasil_Penugasan_CBT_Malahayati';
+const ABSENSI_SHEET_NAME = 'ABSENSI_16_PERTEMUAN';
+const MATERI_SHEET_NAME = 'MATERI_PERKULIAHAN';
+const MATERI_FOLDER_NAME = 'Materi_Perkuliahan_CBT_Malahayati';
+const WAKTU_KULIAH_SHEET_NAME = 'WAKTU_KULIAH';
+const JADWAL_KULIAH_SHEET_NAME = 'JADWAL_KULIAH';
 
 const ALLOWED_DOC_EXTENSIONS = [
   'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
@@ -35,7 +40,14 @@ const MIME_MAP_BY_EXT = {
 function doGet(e) {
   if (e && e.parameter && e.parameter.action) {
     const args = parseGetArgs_(e.parameter);
-    return handleApiRequest(e.parameter.action, args);
+    const payload = handleApiPayload_(e.parameter.action, args);
+    const callback = (e.parameter.callback || '').replace(/[^a-zA-Z0-9_$.]/g, '');
+    if (callback) {
+      return ContentService
+        .createTextOutput(`${callback}(${JSON.stringify(payload)})`)
+        .setMimeType(ContentService.MimeType.JAVASCRIPT);
+    }
+    return createJsonResponse(payload);
   }
   return HtmlService.createTemplateFromFile('Index')
     .evaluate()
@@ -50,6 +62,7 @@ function parseGetArgs_(params) {
     try {
       const parsed = JSON.parse(params.args);
       if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === 'object') return [parsed];
     } catch (_e) {}
   }
   const argKeys = Object.keys(params)
@@ -67,14 +80,15 @@ function parseGetArgs_(params) {
   return [];
 }
 
-// Endpoint API JSON untuk GitHub Pages (fetch POST)
 function doPost(e) {
   try {
     const rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(rawBody);
     const action = body.action || (e && e.parameter && e.parameter.action) || '';
-    const args = Array.isArray(body.args) ? body.args : [];
-    return handleApiRequest(action, args);
+    const args = Array.isArray(body.args)
+      ? body.args
+      : (body.payload !== undefined ? [body.payload] : []);
+    return createJsonResponse(handleApiPayload_(action, args));
   } catch (err) {
     return createJsonResponse({ __error: 'Invalid JSON request: ' + (err.message || String(err)) });
   }
@@ -86,11 +100,25 @@ function createJsonResponse(payload) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function handleApiRequest(action, args) {
+function withLock_(timeoutMs, fn) {
+  const lock = LockService.getScriptLock();
+  const acquired = lock.tryLock(timeoutMs || 10000);
+  if (!acquired) {
+    throw new Error('Server sedang sibuk memproses permintaan lain. Silakan coba beberapa saat lagi.');
+  }
+  try {
+    return fn();
+  } finally {
+    try { lock.releaseLock(); } catch (_e) {}
+  }
+}
+
+function handleApiPayload_(action, args) {
   const allowedFunctions = {
     getLogoSources: () => getLogoSources(),
     loginUser: (a) => loginUser(a[0], a[1]),
     saveStudentAssignmentGroup: (a) => saveStudentAssignmentGroup(a[0]),
+    uploadFileChunk: (a) => uploadFileChunk(a[0]),
     uploadAssignmentDocument: (a) => uploadAssignmentDocument(a[0]),
     getStudentAssignmentSubmissions: (a) => getStudentAssignmentSubmissions(a[0]),
     saveAssignmentSubmissionGrade: (a) => saveAssignmentSubmissionGrade(a[0]),
@@ -102,6 +130,17 @@ function handleApiRequest(action, args) {
     saveExamSoalBlueprint: (a) => saveExamSoalBlueprint(a[0]),
     submitExam: (a) => submitExam(a[0]),
     getAdminDashboardData: () => getAdminDashboardData(),
+    getAdminPanelsMeta: () => getAdminPanelsMeta(),
+    getJadwalKuliahSection: () => getJadwalKuliahSection(),
+    saveJadwalKuliah: (a) => saveJadwalKuliahFlexible_(a),
+    addJadwalKuliah: (a) => saveJadwalKuliahFlexible_(a),
+    updateJadwalKuliah: (a) => updateJadwalKuliahFlexible_(a),
+    deleteJadwalKuliah: (a) => deleteJadwalKuliah(a[0]),
+    getWaktuKuliahSection: () => getWaktuKuliahSection(),
+    saveWaktuKuliah: (a) => saveWaktuKuliahFlexible_(a),
+    addWaktuKuliah: (a) => saveWaktuKuliahFlexible_(a),
+    updateWaktuKuliah: (a) => updateWaktuKuliahFlexible_(a),
+    deleteWaktuKuliah: (a) => deleteWaktuKuliah(a[0]),
     saveEssayGradeByAdmin: (a) => saveEssayGradeByAdmin(a[0]),
     deleteEssayData: (a) => deleteEssayData(a[0], a[1]),
     deleteKelompokTugasData: (a) => deleteKelompokTugasData(a[0], a[1]),
@@ -119,24 +158,141 @@ function handleApiRequest(action, args) {
     importSoalBatch: (a) => importSoalBatch(a[0]),
     updateSoal: (a) => updateSoal(a[0], a[1]),
     manageSoal: (a) => manageSoal(a[0], a[1], a[2], a[3]),
-    saveJadwal: (a) => saveJadwal(a[0], a[1], a[2], a[3], a[4], a[5]),
-    updateJadwal: (a) => updateJadwal(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+    saveJadwal: (a) => saveJadwalFlexible_(a),
+    addJadwal: (a) => saveJadwalFlexible_(a),
+    updateJadwal: (a) => updateJadwalFlexible_(a),
     deleteJadwal: (a) => deleteJadwal(a[0]),
     deleteHasil: (a) => deleteHasil(a[0], a[1], a[2], a[3]),
     clearPelanggaran: () => clearPelanggaran(),
-    updatePengaturan: (a) => updatePengaturan(a[0], a[1], a[2], a[3], a[4], a[5])
+    updatePengaturan: (a) => updatePengaturan(a[0], a[1], a[2], a[3], a[4], a[5]),
+    getAbsensi16Data: (a) => getAbsensi16Data(a[0], a[1]),
+    saveAbsensi16Batch: (a) => saveAbsensi16Batch(a[0]),
+    getMateri16List: (a) => getMateri16List(a[0]),
+    getMateriDownloadPayload: (a) => getMateriDownloadPayload(a[0]),
+    downloadMateri16: (a) => getMateriDownloadPayload(a[0]),
+    uploadMateri16Admin: (a) => uploadMateri16Admin(a[0]),
+    deleteMateri16Admin: (a) => deleteMateri16Admin(a[0])
   };
 
   if (!allowedFunctions[action]) {
-    return createJsonResponse({ __error: 'Endpoint tidak dikenal: ' + action });
+    return { __error: 'Endpoint tidak dikenal: ' + action };
   }
 
   try {
-    const result = allowedFunctions[action](Array.isArray(args) ? args : []);
-    return createJsonResponse(result);
+    const safeArgs = Array.isArray(args) ? args : [];
+    return allowedFunctions[action](safeArgs);
   } catch (err) {
-    return createJsonResponse({ __error: err.message || String(err) });
+    return { __error: err.message || String(err) };
   }
+}
+
+function getAdminPanelsMeta() {
+  return {
+    status: 'success',
+    panels: [
+      { id: 'dashboard', label: 'DASHBOARD', group: 'main' },
+      { id: 'mahasiswa', label: 'PENGATURAN MAHASISWA', group: 'main' },
+      { id: 'mata_kuliah', label: 'PENGATURAN MATA KULIAH', group: 'main' },
+      { id: 'soal', label: 'PENGATURAN SOAL', group: 'main' },
+      { id: 'jadwal_ujian', label: 'PENGATURAN WAKTU UJIAN', group: 'main' },
+      { id: 'jadwal_kuliah', label: 'JADWAL KULIAH', group: 'standalone' },
+      { id: 'waktu_kuliah', label: 'WAKTU KULIAH', group: 'standalone' },
+      { id: 'partisipasi', label: 'PARTISIPASI AKTIF MAHASISWA', group: 'main' },
+      { id: 'absensi_16', label: 'ABSENSI 16 PERTEMUAN', group: 'main' },
+      { id: 'materi_16', label: 'MATERI 16 PERTEMUAN', group: 'main' },
+      { id: 'hasil', label: 'HASIL UJIAN', group: 'main' },
+      { id: 'pelanggaran', label: 'PELANGGARAN', group: 'main' },
+      { id: 'pengaturan', label: 'PENGATURAN SISTEM', group: 'main' }
+    ]
+  };
+}
+
+function saveJadwalFlexible_(args) {
+  if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+    const p = args[0];
+    return saveJadwal(
+      p.kodeMk || p.kode_mk || p.KODE_MK || p.mataKuliah || p.mata_kuliah,
+      p.kelas || p.KELAS,
+      p.tanggal || p.TANGGAL,
+      p.waktuMulai || p.waktu_mulai || p.WAKTU_MULAI || p.jamMulai,
+      p.waktuSelesai || p.waktu_selesai || p.WAKTU_SELESAI || p.jamSelesai,
+      p.jenisUjian || p.jenis_ujian || p.JENIS_UJIAN || p.pertemuan || p.status
+    );
+  }
+  return saveJadwal(args[0], args[1], args[2], args[3], args[4], args[5]);
+}
+
+function updateJadwalFlexible_(args) {
+  if (args.length === 2 && args[1] && typeof args[1] === 'object' && !Array.isArray(args[1])) {
+    const p = args[1];
+    return updateJadwal(
+      args[0],
+      p.kodeMk || p.kode_mk || p.KODE_MK || p.mataKuliah || p.mata_kuliah,
+      p.kelas || p.KELAS,
+      p.tanggal || p.TANGGAL,
+      p.waktuMulai || p.waktu_mulai || p.WAKTU_MULAI || p.jamMulai,
+      p.waktuSelesai || p.waktu_selesai || p.WAKTU_SELESAI || p.jamSelesai,
+      p.jenisUjian || p.jenis_ujian || p.JENIS_UJIAN || p.pertemuan || p.status
+    );
+  }
+  return updateJadwal(args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
+}
+
+function saveJadwalKuliahFlexible_(args) {
+  const p = (args && args.length === 1 && args[0] && typeof args[0] === 'object') ? args[0] : {};
+  return saveJadwalKuliah({
+    kodeMk: p.kodeMk || p.kode_mk || p.KODE_MK || p.mataKuliah || args[0],
+    kelas: p.kelas || p.KELAS || args[1],
+    pertemuan: p.pertemuan || p.PERTEMUAN || args[2],
+    tanggal: p.tanggal || p.TANGGAL || args[3],
+    waktuMulai: p.waktuMulai || p.waktu_mulai || p.WAKTU_MULAI || args[4],
+    waktuSelesai: p.waktuSelesai || p.waktu_selesai || p.WAKTU_SELESAI || args[5],
+    status: p.status || p.STATUS || args[6]
+  });
+}
+
+function updateJadwalKuliahFlexible_(args) {
+  const rowIndex = args ? args[0] : -1;
+  const p = (args && args.length >= 2 && args[1] && typeof args[1] === 'object') ? args[1] : {};
+  return updateJadwalKuliah(rowIndex, {
+    kodeMk: p.kodeMk || p.kode_mk || p.KODE_MK || p.mataKuliah || args[1],
+    kelas: p.kelas || p.KELAS || args[2],
+    pertemuan: p.pertemuan || p.PERTEMUAN || args[3],
+    tanggal: p.tanggal || p.TANGGAL || args[4],
+    waktuMulai: p.waktuMulai || p.waktu_mulai || p.WAKTU_MULAI || args[5],
+    waktuSelesai: p.waktuSelesai || p.waktu_selesai || p.WAKTU_SELESAI || args[6],
+    status: p.status || p.STATUS || args[7]
+  });
+}
+
+function saveWaktuKuliahFlexible_(args) {
+  if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+    return saveWaktuKuliah(args[0]);
+  }
+  return saveWaktuKuliah({
+    kodeMk: args[0],
+    kelas: args[1],
+    hari: args[2],
+    waktuMulai: args[3],
+    waktuSelesai: args[4],
+    ruangan: args[5],
+    keterangan: args[6]
+  });
+}
+
+function updateWaktuKuliahFlexible_(args) {
+  if (args.length === 2 && args[1] && typeof args[1] === 'object' && !Array.isArray(args[1])) {
+    return updateWaktuKuliah(args[0], args[1]);
+  }
+  return updateWaktuKuliah(args[0], {
+    kodeMk: args[1],
+    kelas: args[2],
+    hari: args[3],
+    waktuMulai: args[4],
+    waktuSelesai: args[5],
+    ruangan: args[6],
+    keterangan: args[7]
+  });
 }
 
 function getFileExtLower_(fileName) {
@@ -173,7 +329,99 @@ function decodeBase64ToBytes_(base64Input) {
   return Utilities.base64Decode(raw);
 }
 
-// Endpoint: Mengambil logo dari Google Drive untuk ditampilkan di halaman login
+/**
+ * Menerima potongan Base64 (chunk) dari klien, menyimpannya sementara di CacheService,
+ * lalu menggabungkan & memprosesnya saat chunk terakhir tiba.
+ */
+function uploadFileChunk(payload) {
+  const p = payload || {};
+  const uploadId = String(p.uploadId || '').trim();
+  const chunkIndex = Number(p.chunkIndex || 0);
+  const totalChunks = Math.max(1, Number(p.totalChunks || 1));
+  const fileName = String(p.fileName || '').trim();
+  const mimeType = String(p.mimeType || 'application/octet-stream').trim();
+  const folderType = String(p.folderType || 'TUGAS').trim().toUpperCase();
+  const chunkData = String(p.chunkData || '');
+
+  if (!uploadId || !fileName) {
+    throw new Error('Parameter upload chunk tidak lengkap.');
+  }
+
+  const ext = getFileExtLower_(fileName);
+  if (!ext || ALLOWED_DOC_EXTENSIONS.indexOf(ext) === -1) {
+    throw new Error('Format file .' + (ext || 'tidak diketahui') + ' tidak didukung.');
+  }
+
+  const cache = CacheService.getScriptCache();
+  const chunkKey = `CHUNK_${uploadId}_${chunkIndex}`;
+  cache.put(chunkKey, chunkData, 600); // TTL 10 menit
+
+  if (chunkIndex + 1 < totalChunks) {
+    return {
+      status: 'partial',
+      uploadId: uploadId,
+      receivedChunk: chunkIndex,
+      totalChunks: totalChunks
+    };
+  }
+
+  const keysToRemove = [];
+  const parts = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const k = `CHUNK_${uploadId}_${i}`;
+    keysToRemove.push(k);
+    const part = i === chunkIndex ? chunkData : cache.get(k);
+    if (part === null || part === undefined) {
+      throw new Error(`Bagian upload ke-${i + 1} kadaluarsa atau hilang. Silakan ulangi upload.`);
+    }
+    parts.push(part);
+  }
+
+  const fullBase64 = parts.join('');
+  try { cache.removeAll(keysToRemove); } catch (_e) {}
+
+  if (folderType === 'MATERI') {
+    const res = uploadMateri16Admin({
+      kodeMk: p.kodeMk,
+      pertemuan: p.pertemuan,
+      judul: p.judul,
+      fileName: fileName,
+      mimeType: mimeType,
+      base64Data: fullBase64
+    });
+    const latest = Array.isArray(res && res.list) && res.list.length > 0 ? res.list[res.list.length - 1] : null;
+    return {
+      status: 'success',
+      fileUrl: latest ? (latest.LINK_DOWNLOAD || latest.DOWNLOAD_URL || '') : '',
+      data: res
+    };
+  }
+
+  const res = uploadAssignmentDocument({
+    tipeTugas: p.tugasMode || 'PRIBADI',
+    kodeMk: p.kodeMk,
+    kelas: p.kelas,
+    namaKelompok: p.namaKelompok,
+    npm: p.npm,
+    nama: p.nama,
+    memberNpms: p.anggotaNpm ? String(p.anggotaNpm).split(',').map(x => x.trim()).filter(Boolean) : [],
+    fileName: fileName,
+    mimeType: mimeType,
+    base64Data: fullBase64,
+    catatanMahasiswa: p.catatanMahasiswa || ''
+  });
+
+  if (res && res.status === 'error') {
+    throw new Error(res.message || 'Gagal mengupload dokumen penugasan.');
+  }
+
+  return {
+    status: 'success',
+    fileUrl: res && res.submission ? (res.submission.LINK_DOKUMEN || '') : '',
+    data: res
+  };
+}
+
 function getLogoSources() {
   let base64Uri = '';
   try {
@@ -182,7 +430,7 @@ function getLogoSources() {
     const mimeType = blob.getContentType() || 'image/png';
     const b64 = Utilities.base64Encode(blob.getBytes()).replace(/[\r\n]+/g, '');
     base64Uri = `data:${mimeType};base64,${b64}`;
-  } catch (err) {
+  } catch (_err) {
     base64Uri = '';
   }
 
@@ -196,9 +444,8 @@ function getLogoSources() {
   };
 }
 
-// Helper: Menemukan baris header secara otomatis (mendukung header di baris 1 maupun baris 4)
 function getHeaderRowIndex(data) {
-  const knownHeaders = ['NPM', 'KODE_MK', 'ID_SOAL', 'ID_JADWAL', 'TIMESTAMP', 'KEY', 'NAMA_KELOMPOK', 'BLUEPRINT_KEY', 'ID_UPLOAD'];
+  const knownHeaders = ['NPM', 'KODE_MK', 'ID_SOAL', 'ID_JADWAL', 'ID_WAKTU', 'ID_JADWAL_KULIAH', 'TIMESTAMP', 'KEY', 'NAMA_KELOMPOK', 'BLUEPRINT_KEY', 'ID_UPLOAD'];
   for (let i = 0; i < Math.min(data.length, 10); i++) {
     const rowStr = data[i].map(cell => String(cell).trim().toUpperCase());
     if (knownHeaders.some(h => rowStr.includes(h))) {
@@ -208,7 +455,190 @@ function getHeaderRowIndex(data) {
   return 0;
 }
 
-// Helper: Mengambil batas pelanggaran per unit blokir dari sheet PENGATURAN (default 5: 5 pelanggaran = 1 blokir)
+function getOrCreateJadwalSheet_() {
+  let sheet = SS.getSheetByName('JADWAL');
+  if (!sheet) {
+    sheet = SS.insertSheet('JADWAL');
+    sheet.appendRow(['ID_JADWAL', 'KODE_MK', 'KELAS', 'TANGGAL', 'WAKTU_MULAI', 'WAKTU_SELESAI']);
+  }
+  return sheet;
+}
+
+function getOrCreateJadwalKuliahSheet_() {
+  let sheet = SS.getSheetByName(JADWAL_KULIAH_SHEET_NAME);
+  if (!sheet) {
+    sheet = SS.insertSheet(JADWAL_KULIAH_SHEET_NAME);
+    sheet.appendRow([
+      'ID_JADWAL_KULIAH', 'KODE_MK', 'KELAS', 'PERTEMUAN', 'TANGGAL', 'WAKTU_MULAI', 'WAKTU_SELESAI', 'STATUS'
+    ]);
+  }
+  return sheet;
+}
+
+function getOrCreateWaktuKuliahSheet_() {
+  let sheet = SS.getSheetByName(WAKTU_KULIAH_SHEET_NAME);
+  if (!sheet) {
+    sheet = SS.insertSheet(WAKTU_KULIAH_SHEET_NAME);
+    sheet.appendRow([
+      'ID_WAKTU', 'KODE_MK', 'KELAS', 'HARI', 'WAKTU_MULAI', 'WAKTU_SELESAI', 'RUANGAN', 'KETERANGAN'
+    ]);
+  }
+  return sheet;
+}
+
+function getJadwalKuliahSection() {
+  getOrCreateJadwalKuliahSheet_();
+  return {
+    status: 'success',
+    panel: 'jadwal_kuliah',
+    standalone: true,
+    jadwalKuliah: getSheetData(JADWAL_KULIAH_SHEET_NAME),
+    jadwal: getSheetData('JADWAL'),
+    mataKuliah: getSheetData('MATA_KULIAH').filter(mk => String(mk.KODE_MK).trim().toUpperCase() !== 'TOTAL')
+  };
+}
+
+function saveJadwalKuliah(payload) {
+  return withLock_(10000, () => {
+    const p = payload || {};
+    const cleanMk = String(p.kodeMk || '').trim().toUpperCase();
+    if (!cleanMk) throw new Error('Mata kuliah wajib diisi.');
+    const sheet = getOrCreateJadwalKuliahSheet_();
+    const id = 'JKL-' + new Date().getTime();
+    const cleanKelas = String(p.kelas || 'SEMUA').trim().toUpperCase();
+    const cleanPert = String(p.pertemuan || '1').trim();
+    const cleanTgl = String(p.tanggal || '').trim();
+    const cleanMulai = normalizeTimeHHmm(p.waktuMulai, 'Asia/Jakarta');
+    const cleanSelesai = normalizeTimeHHmm(p.waktuSelesai, 'Asia/Jakarta');
+    const cleanStatus = String(p.status || 'BUKA').trim().toUpperCase();
+    sheet.appendRow([
+      id,
+      cleanMk,
+      cleanKelas,
+      cleanPert,
+      cleanTgl ? `'${cleanTgl}` : '',
+      cleanMulai ? `'${cleanMulai}` : '',
+      cleanSelesai ? `'${cleanSelesai}` : '',
+      cleanStatus
+    ]);
+    return getJadwalKuliahSection();
+  });
+}
+
+function updateJadwalKuliah(rowIndex, payload) {
+  return withLock_(10000, () => {
+    const sheet = getOrCreateJadwalKuliahSheet_();
+    const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
+    const targetRow = Number(rowIndex);
+    if (targetRow >= startDataRow && targetRow <= sheet.getLastRow()) {
+      const p = payload || {};
+      const cleanMulai = normalizeTimeHHmm(p.waktuMulai, 'Asia/Jakarta');
+      const cleanSelesai = normalizeTimeHHmm(p.waktuSelesai, 'Asia/Jakarta');
+      sheet.getRange(targetRow, 2, 1, 7).setValues([[
+        String(p.kodeMk || '').trim().toUpperCase(),
+        String(p.kelas || 'SEMUA').trim().toUpperCase(),
+        String(p.pertemuan || '1').trim(),
+        String(p.tanggal || '').trim() ? `'${String(p.tanggal || '').trim()}` : '',
+        cleanMulai ? `'${cleanMulai}` : '',
+        cleanSelesai ? `'${cleanSelesai}` : '',
+        String(p.status || 'BUKA').trim().toUpperCase()
+      ]]);
+    }
+    return getJadwalKuliahSection();
+  });
+}
+
+function deleteJadwalKuliah(rowIndex) {
+  return withLock_(10000, () => {
+    const sheet = getOrCreateJadwalKuliahSheet_();
+    const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
+    const targetRow = Number(rowIndex);
+    if (targetRow >= startDataRow && targetRow <= sheet.getLastRow()) {
+      sheet.deleteRow(targetRow);
+    }
+    return getJadwalKuliahSection();
+  });
+}
+
+function getWaktuKuliahSection() {
+  getOrCreateWaktuKuliahSheet_();
+  return {
+    status: 'success',
+    panel: 'waktu_kuliah',
+    standalone: true,
+    waktuKuliah: getSheetData(WAKTU_KULIAH_SHEET_NAME),
+    mataKuliah: getSheetData('MATA_KULIAH').filter(mk => String(mk.KODE_MK).trim().toUpperCase() !== 'TOTAL')
+  };
+}
+
+function saveWaktuKuliah(payload) {
+  return withLock_(10000, () => {
+    const p = payload || {};
+    const cleanMk = String(p.kodeMk || p.kode_mk || p.KODE_MK || '').trim().toUpperCase();
+    if (!cleanMk) throw new Error('Kode mata kuliah wajib diisi.');
+
+    const sheet = getOrCreateWaktuKuliahSheet_();
+    const id = 'WKT-' + new Date().getTime();
+    const rawMulai = p.waktuMulai || p.waktu_mulai || p.WAKTU_MULAI || '';
+    const rawSelesai = p.waktuSelesai || p.waktu_selesai || p.WAKTU_SELESAI || '';
+    const cleanMulai = normalizeTimeHHmm(rawMulai, 'Asia/Jakarta');
+    const cleanSelesai = normalizeTimeHHmm(rawSelesai, 'Asia/Jakarta');
+    const cleanKelas = String(p.kelas || p.KELAS || 'SEMUA').trim().toUpperCase();
+    const cleanHari = String(p.hari || p.HARI || p.tanggal || p.TANGGAL || '-').trim().toUpperCase();
+    const cleanRuang = String(p.ruangan || p.RUANGAN || '-').trim();
+    const cleanKet = String(p.keterangan || p.KETERANGAN || '').trim();
+
+    sheet.appendRow([
+      id,
+      cleanMk,
+      cleanKelas,
+      cleanHari,
+      cleanMulai ? `'${cleanMulai}` : '',
+      cleanSelesai ? `'${cleanSelesai}` : '',
+      cleanRuang,
+      cleanKet
+    ]);
+    return getWaktuKuliahSection();
+  });
+}
+
+function updateWaktuKuliah(rowIndex, payload) {
+  return withLock_(10000, () => {
+    const sheet = getOrCreateWaktuKuliahSheet_();
+    const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
+    const targetRow = Number(rowIndex);
+    if (targetRow >= startDataRow && targetRow <= sheet.getLastRow()) {
+      const p = payload || {};
+      const rawMulai = p.waktuMulai || p.waktu_mulai || p.WAKTU_MULAI || '';
+      const rawSelesai = p.waktuSelesai || p.waktu_selesai || p.WAKTU_SELESAI || '';
+      const cleanMulai = normalizeTimeHHmm(rawMulai, 'Asia/Jakarta');
+      const cleanSelesai = normalizeTimeHHmm(rawSelesai, 'Asia/Jakarta');
+      sheet.getRange(targetRow, 2, 1, 7).setValues([[
+        String(p.kodeMk || p.kode_mk || p.KODE_MK || '').trim().toUpperCase(),
+        String(p.kelas || p.KELAS || 'SEMUA').trim().toUpperCase(),
+        String(p.hari || p.HARI || p.tanggal || p.TANGGAL || '-').trim().toUpperCase(),
+        cleanMulai ? `'${cleanMulai}` : '',
+        cleanSelesai ? `'${cleanSelesai}` : '',
+        String(p.ruangan || p.RUANGAN || '-').trim(),
+        String(p.keterangan || p.KETERANGAN || '').trim()
+      ]]);
+    }
+    return getWaktuKuliahSection();
+  });
+}
+
+function deleteWaktuKuliah(rowIndex) {
+  return withLock_(10000, () => {
+    const sheet = getOrCreateWaktuKuliahSheet_();
+    const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
+    const targetRow = Number(rowIndex);
+    if (targetRow >= startDataRow && targetRow <= sheet.getLastRow()) {
+      sheet.deleteRow(targetRow);
+    }
+    return getWaktuKuliahSection();
+  });
+}
+
 function getBatasPelanggaranSetting(settingsList) {
   const settings = settingsList || getSheetData('PENGATURAN');
   const rawVal = settings.find(s => {
@@ -219,7 +649,6 @@ function getBatasPelanggaranSetting(settingsList) {
   return (!Number.isNaN(parsed) && parsed >= 1) ? Math.floor(parsed) : 5;
 }
 
-// Helper: Mengambil batas maksimal jumlah blokir dari sheet PENGATURAN (default 5)
 function getMaxBlokirSetting(settingsList) {
   const settings = settingsList || getSheetData('PENGATURAN');
   const rawVal = settings.find(s => String(s.KEY || '').trim().toUpperCase() === 'MAX_BLOKIR')?.VALUE;
@@ -227,14 +656,13 @@ function getMaxBlokirSetting(settingsList) {
   return (!Number.isNaN(parsed) && parsed >= 0) ? Math.floor(parsed) : 5;
 }
 
-// Helper: Menghitung jumlah pelanggaran, akumulasi blokir, & status blokir mahasiswa per mata kuliah
-// Aturan: batasPelanggaran (default 5) kali pelanggaran dihitung sebagai 1 blokir; blokir terjadi jika blockCount > maxBlokir
 function getSubjectViolationStatus(npm, kodeMk, maxBlokirOverride, pelanggaranList, batasPelanggaranOverride) {
   const cleanNpm = String(npm || '').trim();
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
-  const settings = (!maxBlokirOverride && maxBlokirOverride !== 0) || (!batasPelanggaranOverride && batasPelanggaranOverride !== 0)
-    ? getSheetData('PENGATURAN')
-    : null;
+  const needSettings =
+    (maxBlokirOverride === undefined || maxBlokirOverride === null || Number.isNaN(Number(maxBlokirOverride))) ||
+    (batasPelanggaranOverride === undefined || batasPelanggaranOverride === null || Number.isNaN(Number(batasPelanggaranOverride)));
+  const settings = needSettings ? getSheetData('PENGATURAN') : null;
 
   const batasPelanggaran = (batasPelanggaranOverride !== undefined && batasPelanggaranOverride !== null && !Number.isNaN(Number(batasPelanggaranOverride)) && Number(batasPelanggaranOverride) >= 1)
     ? Math.floor(Number(batasPelanggaranOverride))
@@ -272,10 +700,10 @@ function getSubjectViolationStatus(npm, kodeMk, maxBlokirOverride, pelanggaranLi
   };
 }
 
-// Helper: Normalisasi string waktu menjadi HH:mm
 function normalizeTimeHHmm(val, tz) {
+  const safeTz = tz || SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
   if (val instanceof Date) {
-    return Utilities.formatDate(val, tz, 'HH:mm');
+    return Utilities.formatDate(val, safeTz, 'HH:mm');
   }
   const str = String(val || '').trim();
   const match = str.match(/^(\d{1,2}):(\d{2})/);
@@ -285,7 +713,6 @@ function normalizeTimeHHmm(val, tz) {
   return str;
 }
 
-// Helper: Memisahkan kategori evaluasi (UTS/UAS/QUIZ/PENUGASAN) & format butir soal (PGS/PGK/PKKS/ESSAY)
 function parseJenisSoalValue(rawVal, explicitKategori) {
   const raw = String(rawVal || 'PGS').trim().toUpperCase();
   const exp = String(explicitKategori || '').trim().toUpperCase();
@@ -313,7 +740,6 @@ function parseJenisSoalValue(rawVal, explicitKategori) {
   };
 }
 
-// Helper: Memisahkan Kode MK & Kategori pada sheet HASIL / JADWAL
 function parseMkAndCategory(rawMk, explicitJenis) {
   const str = String(rawMk || '').trim().toUpperCase();
   const exp = String(explicitJenis || '').trim().toUpperCase();
@@ -328,7 +754,6 @@ function parseMkAndCategory(rawMk, explicitJenis) {
   return { kodeMk, kategori };
 }
 
-// Helper: Menghapus nilai penugasan di sheet HASIL untuk daftar NPM & Kode MK tertentu
 function deleteAssignmentScoresFromHasil_(kodeMk, targetNpms) {
   const cleanMk = String(kodeMk || '').trim().toUpperCase();
   const npms = Array.isArray(targetNpms)
@@ -352,7 +777,6 @@ function deleteAssignmentScoresFromHasil_(kodeMk, targetNpms) {
   }
 }
 
-// Helper: Memastikan sheet KELOMPOK_TUGAS tersedia
 function getOrCreateGroupSheet() {
   let sheet = SS.getSheetByName(GROUP_SHEET_NAME);
   if (!sheet) {
@@ -365,7 +789,6 @@ function getOrCreateGroupSheet() {
   return sheet;
 }
 
-// Helper: Memastikan sheet JAWABAN_ESSAY tersedia
 function getOrCreateEssaySheet() {
   let sheet = SS.getSheetByName(ESSAY_SHEET_NAME);
   if (!sheet) {
@@ -378,7 +801,6 @@ function getOrCreateEssaySheet() {
   return sheet;
 }
 
-// Helper: Memastikan sheet PENGATURAN_SOAL_UJIAN tersedia
 function getOrCreateSoalBlueprintSheet() {
   let sheet = SS.getSheetByName(SOAL_BLUEPRINT_SHEET_NAME);
   if (!sheet) {
@@ -390,7 +812,6 @@ function getOrCreateSoalBlueprintSheet() {
   return sheet;
 }
 
-// Helper: Memastikan sheet UPLOAD_PENUGASAN tersedia untuk penyimpanan dokumen hasil tugas
 function getOrCreateAssignmentUploadSheet() {
   let sheet = SS.getSheetByName(ASSIGNMENT_UPLOAD_SHEET_NAME);
   if (!sheet) {
@@ -406,7 +827,6 @@ function getOrCreateAssignmentUploadSheet() {
   return sheet;
 }
 
-// Helper: Mendapatkan atau membuat folder Google Drive khusus dokumen penugasan
 function getOrCreateAssignmentFolder(kodeMk) {
   const settings = getSheetData('PENGATURAN');
   const configuredFolderId = String(settings.find(s => String(s.KEY || '').trim().toUpperCase() === 'FOLDER_PENUGASAN_ID')?.VALUE || '').trim();
@@ -432,23 +852,16 @@ function getOrCreateAssignmentFolder(kodeMk) {
   return subFolders.hasNext() ? subFolders.next() : rootFolder.createFolder(cleanMk);
 }
 
-// Helper: Mengatur izin akses file Google Drive agar dapat dibuka/ditampilkan tanpa blokir
 function ensureFileReadable_(driveFile) {
   if (!driveFile) return '';
   try {
     driveFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-  } catch (_e) {
-    // Jika domain membatasi sharing publik, tetap kembalikan URL file
-  }
+  } catch (_e) {}
   return `https://drive.google.com/file/d/${driveFile.getId()}/view?usp=sharing`;
 }
 
-// Endpoint: Mahasiswa mengunggah dokumen hasil penugasan (Pribadi / Kelompok) ke Google Drive tanpa batasan waktu
 function uploadAssignmentDocument(payload) {
-  const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-
-  try {
+  return withLock_(20000, () => {
     const {
       tipeTugas, jenisTugas, kodeMk, kelas, namaKelompok,
       npm, nama, memberNpms,
@@ -512,12 +925,12 @@ function uploadAssignmentDocument(payload) {
     });
 
     const bytes = decodeBase64ToBytes_(base64Data);
-    const maxBytes = 15 * 1024 * 1024;
+    const maxBytes = 50 * 1024 * 1024;
     if (!bytes || bytes.length === 0) {
       return { status: 'error', message: 'Konten file kosong atau gagal dibaca.' };
     }
     if (bytes.length > maxBytes) {
-      return { status: 'error', message: 'Ukuran file melebihi batas maksimal 15 MB.' };
+      return { status: 'error', message: 'Ukuran file melebihi batas maksimal 50 MB.' };
     }
 
     const safeOriginalName = String(fileName).replace(/[\\/:*?"<>|]+/g, '_').trim();
@@ -632,14 +1045,9 @@ function uploadAssignmentDocument(payload) {
       },
       submissions: getStudentAssignmentSubmissions(cleanNpm)
     };
-  } finally {
-    try {
-      lock.releaseLock();
-    } catch (_e) {}
-  }
+  });
 }
 
-// Endpoint: Mengambil riwayat dokumen penugasan yang terkait dengan mahasiswa (pribadi maupun kelompoknya)
 function getStudentAssignmentSubmissions(npm) {
   const cleanNpm = String(npm || '').trim();
   if (!cleanNpm) return [];
@@ -657,7 +1065,6 @@ function getStudentAssignmentSubmissions(npm) {
   });
 }
 
-// Endpoint: Mahasiswa menghapus dokumen upload penugasan miliknya/kelompoknya termasuk nilai penugasannya
 function deleteStudentAssignmentSubmission(npm, idUpload) {
   const cleanNpm = String(npm || '').trim();
   const cleanId = String(idUpload || '').trim();
@@ -721,7 +1128,6 @@ function deleteStudentAssignmentSubmission(npm, idUpload) {
   };
 }
 
-// Endpoint: Admin menilai dokumen penugasan (dapat berlaku untuk pribadi, satu kelompok rata, maupun nilai per anggota)
 function saveAssignmentSubmissionGrade(payload) {
   const {
     idUpload, rowIndex, kodeMk, kelas, namaKelompok,
@@ -810,6 +1216,8 @@ function saveAssignmentSubmissionGrade(payload) {
   const mkLabel = `${cleanMk} [PENUGASAN]`;
 
   const appliedScores = [];
+  const hData = sheetHasil.getDataRange().getValues();
+  const hHeaderIdx = getHeaderRowIndex(hData);
 
   targetNpms.forEach(npm => {
     const memberScore = Object.prototype.hasOwnProperty.call(customScoreMap, npm)
@@ -824,8 +1232,6 @@ function saveAssignmentSubmissionGrade(payload) {
     const kelasMhs = mhs ? String(mhs.KELAS || cleanKelas || '-').trim().toUpperCase() : (cleanKelas || '-');
     const pelCount = getSubjectViolationStatus(npm, cleanMk).count;
 
-    const hData = sheetHasil.getDataRange().getValues();
-    const hHeaderIdx = getHeaderRowIndex(hData);
     let existingRow = -1;
     for (let r = hHeaderIdx + 1; r < hData.length; r++) {
       const rNpm = String(hData[r][1] || '').trim();
@@ -863,7 +1269,6 @@ function saveAssignmentSubmissionGrade(payload) {
   return getAdminDashboardData();
 }
 
-// Endpoint: Menghapus data upload penugasan termasuk nilainya (sekaligus memindahkan file Drive ke trash)
 function deleteAssignmentSubmissionData(mode, rowIndex, includeScores) {
   const shouldDeleteScores = includeScores === undefined ? true : Boolean(includeScores);
   const sheet = getOrCreateAssignmentUploadSheet();
@@ -1012,7 +1417,6 @@ function applySoalBlueprintServer(soalList, kodeMk, jenisUjian) {
   return soalList;
 }
 
-// Helper: Membaca sheet menjadi array of objects yang aman diserialisasi ke HTML/JSON
 function getSheetData(sheetName) {
   const sheet = SS.getSheetByName(sheetName);
   if (!sheet) return [];
@@ -1031,7 +1435,7 @@ function getSheetData(sheetName) {
     const isEmpty = row.every(cell => cell === '' || cell === null || cell === undefined);
     if (isEmpty) continue;
 
-    let obj = { _rowIndex: r + 1 };
+    const obj = { _rowIndex: r + 1 };
     headers.forEach((h, c) => {
       if (!h) return;
       let val = row[c];
@@ -1060,7 +1464,6 @@ function getSheetData(sheetName) {
   return results;
 }
 
-// 1. AUTENTIKASI LOGIN
 function loginUser(username, password) {
   const settings = getSheetData('PENGATURAN');
   const adminUser = String(settings.find(s => s.KEY === 'ADMIN_USER')?.VALUE || 'admin').trim();
@@ -1069,7 +1472,7 @@ function loginUser(username, password) {
   const maxBlokir = getMaxBlokirSetting(settings);
 
   if (String(username || '').trim() === adminUser && String(password || '').trim() === adminPass) {
-    return { status: 'success', role: 'admin' };
+    return { status: 'success', role: 'admin', panels: getAdminPanelsMeta().panels };
   }
 
   const mhsList = getSheetData('MAHASISWA');
@@ -1117,86 +1520,84 @@ function loginUser(username, password) {
   };
 }
 
-// Endpoint: Menyimpan pilihan kelompok & anggota penugasan mahasiswa tanpa batasan waktu
 function saveStudentAssignmentGroup(payload) {
-  const { kodeMk, kelas, namaKelompok, ketuaNpm, ketuaNama, members } = payload || {};
-  const cleanMk = String(kodeMk || '').trim().toUpperCase();
-  const cleanKelas = String(kelas || '').trim().toUpperCase();
-  const cleanGroup = String(namaKelompok || '').trim().toUpperCase();
+  return withLock_(10000, () => {
+    const { kodeMk, kelas, namaKelompok, ketuaNpm, ketuaNama, members } = payload || {};
+    const cleanMk = String(kodeMk || '').trim().toUpperCase();
+    const cleanKelas = String(kelas || '').trim().toUpperCase();
+    const cleanGroup = String(namaKelompok || '').trim().toUpperCase();
 
-  if (!cleanMk || !cleanGroup) {
-    return { status: 'error', message: 'Mata kuliah dan nama/nomor kelompok wajib diisi.' };
-  }
+    if (!cleanMk || !cleanGroup) {
+      return { status: 'error', message: 'Mata kuliah dan nama/nomor kelompok wajib diisi.' };
+    }
 
-  const mhsList = getSheetData('MAHASISWA');
-  const memberNpmsRaw = Array.isArray(members) ? members.map(x => String(x).trim()) : [];
-  if (ketuaNpm && !memberNpmsRaw.includes(String(ketuaNpm).trim())) {
-    memberNpmsRaw.unshift(String(ketuaNpm).trim());
-  }
-  const uniqueNpms = [...new Set(memberNpmsRaw.filter(Boolean))];
+    const mhsList = getSheetData('MAHASISWA');
+    const memberNpmsRaw = Array.isArray(members) ? members.map(x => String(x).trim()) : [];
+    if (ketuaNpm && !memberNpmsRaw.includes(String(ketuaNpm).trim())) {
+      memberNpmsRaw.unshift(String(ketuaNpm).trim());
+    }
+    const uniqueNpms = [...new Set(memberNpmsRaw.filter(Boolean))];
 
-  const resolvedMembers = uniqueNpms.map(npm => {
-    const found = mhsList.find(m => String(m.NPM).trim() === npm);
+    const resolvedMembers = uniqueNpms.map(npm => {
+      const found = mhsList.find(m => String(m.NPM).trim() === npm);
+      return {
+        NPM: npm,
+        NAMA: found ? String(found.NAMA).trim() : (npm === String(ketuaNpm).trim() ? String(ketuaNama || npm).trim() : npm)
+      };
+    });
+
+    const sheet = getOrCreateGroupSheet();
+    const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
+    const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+
+    const anggotaNpmStr = resolvedMembers.map(x => x.NPM).join(', ');
+    const anggotaNamaStr = resolvedMembers.map(x => x.NAMA).join(', ');
+
+    const groupData = sheet.getDataRange().getValues();
+    const headerIdx = getHeaderRowIndex(groupData);
+    const headers = groupData[headerIdx].map(h => String(h).trim().toUpperCase());
+    const mkCol = headers.indexOf('KODE_MK');
+    const klsCol = headers.indexOf('KELAS');
+    const grpCol = headers.indexOf('NAMA_KELOMPOK');
+
+    let matchedRow = -1;
+    for (let r = headerIdx + 1; r < groupData.length; r++) {
+      const rMk = mkCol >= 0 ? String(groupData[r][mkCol] || '').trim().toUpperCase() : '';
+      const rKls = klsCol >= 0 ? String(groupData[r][klsCol] || '').trim().toUpperCase() : '';
+      const rGrp = grpCol >= 0 ? String(groupData[r][grpCol] || '').trim().toUpperCase() : '';
+      if (rMk === cleanMk && rKls === cleanKelas && rGrp === cleanGroup) {
+        matchedRow = r + 1;
+        break;
+      }
+    }
+
+    const rowValues = [
+      timestamp, cleanMk, cleanKelas, cleanGroup,
+      String(ketuaNpm || '').trim(), String(ketuaNama || '').trim(),
+      anggotaNpmStr, anggotaNamaStr
+    ];
+
+    if (matchedRow > 0) {
+      sheet.getRange(matchedRow, 1, 1, rowValues.length).setValues([rowValues]);
+    } else {
+      sheet.appendRow(rowValues);
+    }
+
     return {
-      NPM: npm,
-      NAMA: found ? String(found.NAMA).trim() : (npm === String(ketuaNpm).trim() ? String(ketuaNama || npm).trim() : npm)
+      status: 'success',
+      group: {
+        KODE_MK: cleanMk,
+        KELAS: cleanKelas,
+        NAMA_KELOMPOK: cleanGroup,
+        ANGGOTA_NPM: anggotaNpmStr,
+        ANGGOTA_NAMA: anggotaNamaStr,
+        members: resolvedMembers
+      },
+      existingGroups: getSheetData(GROUP_SHEET_NAME)
     };
   });
-
-  const sheet = getOrCreateGroupSheet();
-  const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
-  const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
-
-  const anggotaNpmStr = resolvedMembers.map(x => x.NPM).join(', ');
-  const anggotaNamaStr = resolvedMembers.map(x => x.NAMA).join(', ');
-
-  const groupData = sheet.getDataRange().getValues();
-  const headerIdx = getHeaderRowIndex(groupData);
-  const headers = groupData[headerIdx].map(h => String(h).trim().toUpperCase());
-  const mkCol = headers.indexOf('KODE_MK');
-  const klsCol = headers.indexOf('KELAS');
-  const grpCol = headers.indexOf('NAMA_KELOMPOK');
-
-  let matchedRow = -1;
-  for (let r = headerIdx + 1; r < groupData.length; r++) {
-    const rMk = mkCol >= 0 ? String(groupData[r][mkCol] || '').trim().toUpperCase() : '';
-    const rKls = klsCol >= 0 ? String(groupData[r][klsCol] || '').trim().toUpperCase() : '';
-    const rGrp = grpCol >= 0 ? String(groupData[r][grpCol] || '').trim().toUpperCase() : '';
-    if (rMk === cleanMk && rKls === cleanKelas && rGrp === cleanGroup) {
-      matchedRow = r + 1;
-      break;
-    }
-  }
-
-  const rowValues = [
-    timestamp, cleanMk, cleanKelas, cleanGroup,
-    String(ketuaNpm || '').trim(), String(ketuaNama || '').trim(),
-    anggotaNpmStr, anggotaNamaStr
-  ];
-
-  if (matchedRow > 0) {
-    sheet.getRange(matchedRow, 1, 1, rowValues.length).setValues([rowValues]);
-  } else {
-    sheet.appendRow(rowValues);
-  }
-
-  return {
-    status: 'success',
-    group: {
-      KODE_MK: cleanMk,
-      KELAS: cleanKelas,
-      NAMA_KELOMPOK: cleanGroup,
-      ANGGOTA_NPM: anggotaNpmStr,
-      ANGGOTA_NAMA: anggotaNamaStr,
-      members: resolvedMembers
-    },
-    existingGroups: getSheetData(GROUP_SHEET_NAME)
-  };
 }
 
-// 2. VALIDASI TOKEN, BLOKIR PER MATA KULIAH, RIWAYAT UJIAN & JADWAL WAKTU
-// Catatan: Bila disetting blokir 5 kali (maxBlokir = 5), mahasiswa diizinkan mengikuti ujian yang sama kembali
-// dan nilai yang dipakai di sheet HASIL adalah nilai yang terakhir (diperbarui/ditimpa).
 function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
   const settings = getSheetData('PENGATURAN');
   const validToken = String(settings.find(s => s.KEY === 'TOKEN_UJIAN')?.VALUE || '').trim();
@@ -1220,7 +1621,6 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
     };
   }
 
-  // Jika maxBlokir >= 5, mahasiswa diperbolehkan mengikuti ujian yang sama kembali dan nilai yang dipakai adalah nilai terakhir
   const allowRetakeWhenMaxBlock5 = maxBlokir >= 5;
   if (!allowRetakeWhenMaxBlock5) {
     const hasilList = getSheetData('HASIL');
@@ -1343,7 +1743,7 @@ function validateExamAccess(npm, kodeMk, tokenInput, jenisUjianInput) {
 }
 
 function shuffleArray(array) {
-  let arr = array.slice();
+  const arr = array.slice();
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [arr[i], arr[j]] = [arr[j], arr[i]];
@@ -1351,208 +1751,209 @@ function shuffleArray(array) {
   return arr;
 }
 
-// 3. CATAT PELANGGARAN (BATAS PELANGGARAN = 1 BLOKIR) & BLOKIR OTOMATIS PER MATA KULIAH
 function recordViolation(npm, nama, kelas, kodeMk, jenisPelanggaran, maxBlokirOverride, batasPelanggaranOverride) {
-  const sheetPel = SS.getSheetByName('PELANGGARAN');
-  const sheetMhs = SS.getSheetByName('MAHASISWA');
-  const mhsData = getSheetData('MAHASISWA');
-  const mhs = mhsData.find(m => String(m.NPM).trim() === String(npm).trim());
+  return withLock_(10000, () => {
+    const sheetPel = SS.getSheetByName('PELANGGARAN');
+    const sheetMhs = SS.getSheetByName('MAHASISWA');
+    const mhsData = getSheetData('MAHASISWA');
+    const mhs = mhsData.find(m => String(m.NPM).trim() === String(npm).trim());
 
-  const cleanMk = parseMkAndCategory(kodeMk, '').kodeMk;
-  const settings = getSheetData('PENGATURAN');
+    const cleanMk = parseMkAndCategory(kodeMk, '').kodeMk;
+    const settings = getSheetData('PENGATURAN');
 
-  const batasPelanggaran = (batasPelanggaranOverride !== undefined && batasPelanggaranOverride !== null && !Number.isNaN(Number(batasPelanggaranOverride)) && Number(batasPelanggaranOverride) >= 1)
-    ? Math.floor(Number(batasPelanggaranOverride))
-    : getBatasPelanggaranSetting(settings);
+    const batasPelanggaran = (batasPelanggaranOverride !== undefined && batasPelanggaranOverride !== null && !Number.isNaN(Number(batasPelanggaranOverride)) && Number(batasPelanggaranOverride) >= 1)
+      ? Math.floor(Number(batasPelanggaranOverride))
+      : getBatasPelanggaranSetting(settings);
 
-  const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null && !Number.isNaN(Number(maxBlokirOverride)) && Number(maxBlokirOverride) >= 0)
-    ? Math.floor(Number(maxBlokirOverride))
-    : getMaxBlokirSetting(settings);
+    const maxBlokir = (maxBlokirOverride !== undefined && maxBlokirOverride !== null && !Number.isNaN(Number(maxBlokirOverride)) && Number(maxBlokirOverride) >= 0)
+      ? Math.floor(Number(maxBlokirOverride))
+      : getMaxBlokirSetting(settings);
 
-  const prevStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
-  const count = prevStatus.count + 1;
-  const blockCount = Math.floor(count / batasPelanggaran);
-  const isBlocked = blockCount > maxBlokir;
+    const prevStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
+    const count = prevStatus.count + 1;
+    const blockCount = Math.floor(count / batasPelanggaran);
+    const isBlocked = blockCount > maxBlokir;
 
-  const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
-  const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+    const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
+    const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
 
-  sheetPel.appendRow([timestamp, npm, nama, kelas, cleanMk, jenisPelanggaran, count]);
+    sheetPel.appendRow([timestamp, npm, nama, kelas, cleanMk, jenisPelanggaran, count]);
 
-  if (mhs) {
-    const totalPelanggaranAllMk = (Number(mhs.JML_PELANGGARAN) || 0) + 1;
-    sheetMhs.getRange(mhs._rowIndex, 6).setValue(totalPelanggaranAllMk);
-  }
+    if (mhs && mhs._rowIndex) {
+      const totalPelanggaranAllMk = (Number(mhs.JML_PELANGGARAN) || 0) + 1;
+      sheetMhs.getRange(mhs._rowIndex, 6).setValue(totalPelanggaranAllMk);
+    }
 
-  return {
-    count: count,
-    batasPelanggaran: batasPelanggaran,
-    blockCount: blockCount,
-    maxBlokir: maxBlokir,
-    blocked: isBlocked,
-    kodeMk: cleanMk
-  };
+    return {
+      count: count,
+      batasPelanggaran: batasPelanggaran,
+      blockCount: blockCount,
+      maxBlokir: maxBlokir,
+      blocked: isBlocked,
+      kodeMk: cleanMk
+    };
+  });
 }
 
-// 4. SUBMIT JAWABAN & HITUNG SKOR OTOMATIS (TANPA BATASAN WAKTU PENGIRIMAN)
-// Bila maxBlokir >= 5, nilai yang dipakai pada sheet HASIL adalah nilai terakhir (memperbarui baris hasil sebelumnya jika ada)
 function submitExam(payload) {
-  const { npm, nama, kelas, kodeMk, jenisUjian, answers, pelanggaranCount, isBlocked } = payload || {};
-  const cleanMk = String(kodeMk || '').trim().toUpperCase();
-  const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
-    ? String(jenisUjian).trim().toUpperCase()
-    : '';
+  return withLock_(15000, () => {
+    const { npm, nama, kelas, kodeMk, jenisUjian, answers, pelanggaranCount, isBlocked } = payload || {};
+    const cleanMk = String(kodeMk || '').trim().toUpperCase();
+    const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
+      ? String(jenisUjian).trim().toUpperCase()
+      : '';
 
-  const allSoalMk = getSheetData('SOAL').filter(s => String(s.KODE_MK).trim().toUpperCase() === cleanMk);
-  const specificSoal = cleanJenis
-    ? allSoalMk.filter(s => String(s.KATEGORI_UJIAN || 'UTS').trim().toUpperCase() === cleanJenis)
-    : allSoalMk;
-  const soalList = specificSoal.length > 0 ? specificSoal : allSoalMk;
+    const allSoalMk = getSheetData('SOAL').filter(s => String(s.KODE_MK).trim().toUpperCase() === cleanMk);
+    const specificSoal = cleanJenis
+      ? allSoalMk.filter(s => String(s.KATEGORI_UJIAN || 'UTS').trim().toUpperCase() === cleanJenis)
+      : allSoalMk;
+    const soalList = specificSoal.length > 0 ? specificSoal : allSoalMk;
 
-  const settings = getSheetData('PENGATURAN');
-  const kkm = Number(settings.find(s => s.KEY === 'KKM')?.VALUE || 70);
-  const batasPelanggaran = getBatasPelanggaranSetting(settings);
-  const maxBlokir = getMaxBlokirSetting(settings);
+    const settings = getSheetData('PENGATURAN');
+    const kkm = Number(settings.find(s => s.KEY === 'KKM')?.VALUE || 70);
+    const batasPelanggaran = getBatasPelanggaranSetting(settings);
+    const maxBlokir = getMaxBlokirSetting(settings);
 
-  let totalScore = 0;
-  let maxPossibleScore = 0;
-  const essayItems = [];
+    let totalScore = 0;
+    let maxPossibleScore = 0;
+    const essayItems = [];
 
-  soalList.forEach(soal => {
-    const jenis = String(soal.JENIS_SOAL).trim().toUpperCase();
-    const userAns = answers ? answers[soal.ID_SOAL] : undefined;
+    soalList.forEach(soal => {
+      const jenis = String(soal.JENIS_SOAL).trim().toUpperCase();
+      const userAns = answers ? answers[soal.ID_SOAL] : undefined;
 
-    if (jenis === 'ESSAY') {
-      essayItems.push({
-        idSoal: soal.ID_SOAL,
-        pertanyaan: soal.PERTANYAAN,
-        jawaban: userAns !== undefined && userAns !== null ? String(userAns).trim() : ''
-      });
-      return;
-    }
-
-    const bobot = Number(soal.SKOR) || 2;
-    maxPossibleScore += bobot;
-    if (!userAns) return;
-
-    const kunci = String(soal.KUNCI_JAWABAN).trim().toUpperCase();
-
-    if (jenis === 'PGS') {
-      if (String(userAns).trim().toUpperCase() === kunci) {
-        totalScore += bobot;
+      if (jenis === 'ESSAY') {
+        essayItems.push({
+          idSoal: soal.ID_SOAL,
+          pertanyaan: soal.PERTANYAAN,
+          jawaban: userAns !== undefined && userAns !== null ? String(userAns).trim() : ''
+        });
+        return;
       }
-    } else if (jenis === 'PGK') {
-      const kArr = kunci.split(',').map(x => x.trim()).sort().join(',');
-      const uArr = Array.isArray(userAns) ? userAns.map(x => String(x).trim().toUpperCase()).sort().join(',') : '';
-      if (kArr === uArr) totalScore += bobot;
-    } else if (jenis === 'PKKS') {
-      const kArr = kunci.split(',').map(x => x.trim());
-      const uArr = Array.isArray(userAns) ? userAns.map(x => String(x).trim().toUpperCase()) : [];
-      if (kArr.length === uArr.length && kArr.every((val, idx) => val === uArr[idx])) {
-        totalScore += bobot;
-      }
-    }
-  });
 
-  const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
-  const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
-  const mkLabelHasil = cleanJenis ? `${cleanMk} [${cleanJenis}]` : cleanMk;
+      const bobot = Number(soal.SKOR) || 2;
+      maxPossibleScore += bobot;
+      if (!userAns) return;
 
-  if (essayItems.length > 0) {
-    const essaySheet = getOrCreateEssaySheet();
-    const eData = essaySheet.getDataRange().getValues();
-    const eHeaderIdx = getHeaderRowIndex(eData);
-    const eHeaders = eData[eHeaderIdx].map(h => String(h).trim().toUpperCase());
-    const eNpmCol = eHeaders.indexOf('NPM');
-    const eMkCol = eHeaders.indexOf('KODE_MK');
-    const eJnsCol = eHeaders.indexOf('JENIS_UJIAN');
-    const targetJns = cleanJenis || 'UTS';
+      const kunci = String(soal.KUNCI_JAWABAN).trim().toUpperCase();
 
-    if (maxBlokir >= 5) {
-      for (let r = eData.length - 1; r >= eHeaderIdx + 1; r--) {
-        const rNpm = eNpmCol >= 0 ? String(eData[r][eNpmCol] || '').trim() : '';
-        const rMk = eMkCol >= 0 ? String(eData[r][eMkCol] || '').trim().toUpperCase() : '';
-        const rJns = eJnsCol >= 0 ? String(eData[r][eJnsCol] || '').trim().toUpperCase() : 'UTS';
-        if (rNpm === String(npm).trim() && rMk === cleanMk && rJns === targetJns) {
-          essaySheet.deleteRow(r + 1);
+      if (jenis === 'PGS') {
+        if (String(userAns).trim().toUpperCase() === kunci) {
+          totalScore += bobot;
+        }
+      } else if (jenis === 'PGK') {
+        const kArr = kunci.split(',').map(x => x.trim()).sort().join(',');
+        const uArr = Array.isArray(userAns) ? userAns.map(x => String(x).trim().toUpperCase()).sort().join(',') : '';
+        if (kArr === uArr) totalScore += bobot;
+      } else if (jenis === 'PKKS') {
+        const kArr = kunci.split(',').map(x => x.trim());
+        const uArr = Array.isArray(userAns) ? userAns.map(x => String(x).trim().toUpperCase()) : [];
+        if (kArr.length === uArr.length && kArr.every((val, idx) => val === uArr[idx])) {
+          totalScore += bobot;
         }
       }
-    }
-
-    essayItems.forEach(item => {
-      essaySheet.appendRow([
-        timestamp, npm, nama, kelas, cleanMk, targetJns,
-        item.idSoal, item.pertanyaan, item.jawaban, '', 'MENUNGGU_NILAI_ADMIN'
-      ]);
     });
-  }
 
-  const subjectStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
-  const actualPelanggaranMk = Math.max(Number(pelanggaranCount) || 0, subjectStatus.count);
-  const actualBlockCount = Math.floor(actualPelanggaranMk / batasPelanggaran);
-  const blockedOnSubject = Boolean(isBlocked) || (actualBlockCount > maxBlokir);
+    const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
+    const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+    const mkLabelHasil = cleanJenis ? `${cleanMk} [${cleanJenis}]` : cleanMk;
 
-  const hasObjective = maxPossibleScore > 0;
-  const finalNilai = hasObjective ? Math.round((totalScore / maxPossibleScore) * 100) : 0;
-  const statusLulus = essayItems.length > 0 && !hasObjective
-    ? 'MENUNGGU_ESSAY'
-    : (finalNilai >= kkm ? 'LULUS' : 'REMEDIAL');
+    if (essayItems.length > 0) {
+      const essaySheet = getOrCreateEssaySheet();
+      const eData = essaySheet.getDataRange().getValues();
+      const eHeaderIdx = getHeaderRowIndex(eData);
+      const eHeaders = eData[eHeaderIdx].map(h => String(h).trim().toUpperCase());
+      const eNpmCol = eHeaders.indexOf('NPM');
+      const eMkCol = eHeaders.indexOf('KODE_MK');
+      const eJnsCol = eHeaders.indexOf('JENIS_UJIAN');
+      const targetJns = cleanJenis || 'UTS';
 
-  const sheetHasil = SS.getSheetByName('HASIL');
-  const hasilRowValues = [
-    timestamp, npm, nama, kelas, mkLabelHasil, finalNilai, statusLulus, actualPelanggaranMk
-  ];
-
-  // Bila batas blokir disetting 5 kali (maxBlokir >= 5), nilai yang dipakai adalah nilai yang terakhir
-  if (maxBlokir >= 5 && sheetHasil) {
-    const hData = sheetHasil.getDataRange().getValues();
-    const hHeaderIdx = getHeaderRowIndex(hData);
-    let existingRow = -1;
-    for (let r = hData.length - 1; r >= hHeaderIdx + 1; r--) {
-      const rNpm = String(hData[r][1] || '').trim();
-      const parsedRowMk = parseMkAndCategory(hData[r][4], '');
-      const rMk = String(hData[r][4] || '').trim().toUpperCase();
-      const sameSubject = parsedRowMk.kodeMk === cleanMk || rMk === cleanMk;
-      const sameCategory = !cleanJenis || (parsedRowMk.kategori || 'UTS') === cleanJenis;
-      if (rNpm === String(npm).trim() && sameSubject && sameCategory) {
-        existingRow = r + 1;
-        break;
+      if (maxBlokir >= 5) {
+        for (let r = eData.length - 1; r >= eHeaderIdx + 1; r--) {
+          const rNpm = eNpmCol >= 0 ? String(eData[r][eNpmCol] || '').trim() : '';
+          const rMk = eMkCol >= 0 ? String(eData[r][eMkCol] || '').trim().toUpperCase() : '';
+          const rJns = eJnsCol >= 0 ? String(eData[r][eJnsCol] || '').trim().toUpperCase() : 'UTS';
+          if (rNpm === String(npm).trim() && rMk === cleanMk && rJns === targetJns) {
+            essaySheet.deleteRow(r + 1);
+          }
+        }
       }
+
+      essayItems.forEach(item => {
+        essaySheet.appendRow([
+          timestamp, npm, nama, kelas, cleanMk, targetJns,
+          item.idSoal, item.pertanyaan, item.jawaban, '', 'MENUNGGU_NILAI_ADMIN'
+        ]);
+      });
     }
 
-    if (existingRow > 0) {
-      sheetHasil.getRange(existingRow, 1, 1, 8).setValues([hasilRowValues]);
+    const subjectStatus = getSubjectViolationStatus(npm, cleanMk, maxBlokir, null, batasPelanggaran);
+    const actualPelanggaranMk = Math.max(Number(pelanggaranCount) || 0, subjectStatus.count);
+    const actualBlockCount = Math.floor(actualPelanggaranMk / batasPelanggaran);
+    const blockedOnSubject = Boolean(isBlocked) || (actualBlockCount > maxBlokir);
+
+    const hasObjective = maxPossibleScore > 0;
+    const finalNilai = hasObjective ? Math.round((totalScore / maxPossibleScore) * 100) : 0;
+    const statusLulus = essayItems.length > 0 && !hasObjective
+      ? 'MENUNGGU_ESSAY'
+      : (finalNilai >= kkm ? 'LULUS' : 'REMEDIAL');
+
+    const sheetHasil = SS.getSheetByName('HASIL');
+    const hasilRowValues = [
+      timestamp, npm, nama, kelas, mkLabelHasil, finalNilai, statusLulus, actualPelanggaranMk
+    ];
+
+    if (maxBlokir >= 5 && sheetHasil) {
+      const hData = sheetHasil.getDataRange().getValues();
+      const hHeaderIdx = getHeaderRowIndex(hData);
+      let existingRow = -1;
+      for (let r = hData.length - 1; r >= hHeaderIdx + 1; r--) {
+        const rNpm = String(hData[r][1] || '').trim();
+        const parsedRowMk = parseMkAndCategory(hData[r][4], '');
+        const rMk = String(hData[r][4] || '').trim().toUpperCase();
+        const sameSubject = parsedRowMk.kodeMk === cleanMk || rMk === cleanMk;
+        const sameCategory = !cleanJenis || (parsedRowMk.kategori || 'UTS') === cleanJenis;
+        if (rNpm === String(npm).trim() && sameSubject && sameCategory) {
+          existingRow = r + 1;
+          break;
+        }
+      }
+
+      if (existingRow > 0) {
+        sheetHasil.getRange(existingRow, 1, 1, 8).setValues([hasilRowValues]);
+      } else {
+        sheetHasil.appendRow(hasilRowValues);
+      }
     } else {
       sheetHasil.appendRow(hasilRowValues);
     }
-  } else {
-    sheetHasil.appendRow(hasilRowValues);
-  }
 
-  const mhs = getSheetData('MAHASISWA').find(m => String(m.NPM).trim() === String(npm).trim());
-  if (mhs) {
-    const sheetMhs = SS.getSheetByName('MAHASISWA');
-    sheetMhs.getRange(mhs._rowIndex, 4).setValue('SUDAH UJIAN');
-  }
+    const mhs = getSheetData('MAHASISWA').find(m => String(m.NPM).trim() === String(npm).trim());
+    if (mhs && mhs._rowIndex) {
+      const sheetMhs = SS.getSheetByName('MAHASISWA');
+      sheetMhs.getRange(mhs._rowIndex, 4).setValue('SUDAH UJIAN');
+    }
 
-  return {
-    status: 'success',
-    nilai: finalNilai,
-    statusLulus: statusLulus,
-    kkm: kkm,
-    hasPendingEssay: essayItems.length > 0,
-    blockedOnSubject: blockedOnSubject,
-    pelanggaranCount: actualPelanggaranMk,
-    blockCount: actualBlockCount,
-    batasPelanggaran: batasPelanggaran,
-    maxBlokir: maxBlokir,
-    usedLatestScore: maxBlokir >= 5
-  };
+    return {
+      status: 'success',
+      nilai: finalNilai,
+      statusLulus: statusLulus,
+      kkm: kkm,
+      hasPendingEssay: essayItems.length > 0,
+      blockedOnSubject: blockedOnSubject,
+      pelanggaranCount: actualPelanggaranMk,
+      blockCount: actualBlockCount,
+      batasPelanggaran: batasPelanggaran,
+      maxBlokir: maxBlokir,
+      usedLatestScore: maxBlokir >= 5
+    };
+  });
 }
 
-// ================= ADMIN CRUD ENDPOINTS =================
-
 function getAdminDashboardData() {
+  getOrCreateJadwalSheet_();
+  getOrCreateJadwalKuliahSheet_();
+  getOrCreateWaktuKuliahSheet_();
   const uploads = getSheetData(ASSIGNMENT_UPLOAD_SHEET_NAME).map(row => {
     const fId = String(row.DRIVE_FILE_ID || '').trim();
     const normalizedLink = fId
@@ -1562,10 +1963,13 @@ function getAdminDashboardData() {
   });
 
   return {
+    panels: getAdminPanelsMeta().panels,
     mahasiswa: getSheetData('MAHASISWA'),
     mataKuliah: getSheetData('MATA_KULIAH'),
     soal: getSheetData('SOAL'),
     jadwal: getSheetData('JADWAL'),
+    jadwalKuliah: getSheetData(JADWAL_KULIAH_SHEET_NAME),
+    waktuKuliah: getSheetData(WAKTU_KULIAH_SHEET_NAME),
     hasil: getSheetData('HASIL'),
     pelanggaran: getSheetData('PELANGGARAN'),
     pengaturan: getSheetData('PENGATURAN'),
@@ -1726,6 +2130,8 @@ function saveGroupAssignmentScore(payload) {
   const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
   const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
   const mkLabel = `${cleanMk} [PENUGASAN]`;
+  const hData = sheetHasil.getDataRange().getValues();
+  const hHeaderIdx = getHeaderRowIndex(hData);
 
   targetNpms.forEach(npm => {
     const mhs = mhsList.find(m => String(m.NPM).trim() === npm);
@@ -1733,8 +2139,6 @@ function saveGroupAssignmentScore(payload) {
     const kelasMhs = mhs ? String(mhs.KELAS || cleanKelas || '-').trim().toUpperCase() : (cleanKelas || '-');
     const pelCount = getSubjectViolationStatus(npm, cleanMk).count;
 
-    const hData = sheetHasil.getDataRange().getValues();
-    const hHeaderIdx = getHeaderRowIndex(hData);
     let existingRow = -1;
     for (let r = hHeaderIdx + 1; r < hData.length; r++) {
       const rNpm = String(hData[r][1] || '').trim();
@@ -1763,7 +2167,6 @@ function saveGroupAssignmentScore(payload) {
   return getAdminDashboardData();
 }
 
-// CRUD Mahasiswa
 function addMahasiswa(npm, nama, kelas) {
   SS.getSheetByName('MAHASISWA').appendRow([String(npm).trim(), String(nama).trim(), String(kelas).trim().toUpperCase(), 'BELUM UJIAN', 'AKTIF', 0]);
   return getAdminDashboardData();
@@ -1782,11 +2185,12 @@ function updateMahasiswa(rowIndex, npm, nama, kelas) {
 
 function importMahasiswaBatch(rows) {
   const sheet = SS.getSheetByName('MAHASISWA');
-  rows.forEach(r => {
-    if (r.NPM && r.NAMA) {
-      sheet.appendRow([String(r.NPM).trim(), String(r.NAMA).trim(), String(r.KELAS || '-').trim().toUpperCase(), 'BELUM UJIAN', 'AKTIF', 0]);
-    }
-  });
+  const newRows = (rows || [])
+    .filter(r => r && r.NPM && r.NAMA)
+    .map(r => [String(r.NPM).trim(), String(r.NAMA).trim(), String(r.KELAS || '-').trim().toUpperCase(), 'BELUM UJIAN', 'AKTIF', 0]);
+  if (newRows.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, newRows.length, 6).setValues(newRows);
+  }
   return getAdminDashboardData();
 }
 
@@ -1866,7 +2270,6 @@ function resetBlokirMahasiswaByMk(npm, kodeMk) {
   return getAdminDashboardData();
 }
 
-// CRUD Mata Kuliah
 function addMataKuliah(kode, nama, sks) {
   SS.getSheetByName('MATA_KULIAH').appendRow([String(kode).trim().toUpperCase(), String(nama).trim(), Number(sks) || 2]);
   return getAdminDashboardData();
@@ -1885,11 +2288,12 @@ function updateMataKuliah(rowIndex, kode, nama, sks) {
 
 function importMataKuliahBatch(rows) {
   const sheet = SS.getSheetByName('MATA_KULIAH');
-  rows.forEach(r => {
-    if (r.KODE_MK && r.NAMA_MK) {
-      sheet.appendRow([String(r.KODE_MK).trim().toUpperCase(), String(r.NAMA_MK).trim(), Number(r.SKS) || 2]);
-    }
-  });
+  const newRows = (rows || [])
+    .filter(r => r && r.KODE_MK && r.NAMA_MK)
+    .map(r => [String(r.KODE_MK).trim().toUpperCase(), String(r.NAMA_MK).trim(), Number(r.SKS) || 2]);
+  if (newRows.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, newRows.length, 3).setValues(newRows);
+  }
   return getAdminDashboardData();
 }
 
@@ -1905,7 +2309,6 @@ function deleteMataKuliah(mode, rowIndex) {
   return getAdminDashboardData();
 }
 
-// CRUD Soal
 function addSoal(data) {
   const id = 'SOAL-' + new Date().getTime();
   const meta = parseJenisSoalValue(data.jenis, data.kategoriUjian);
@@ -2006,62 +2409,68 @@ function manageSoal(action, rowIndex, kodeMk, skorVal) {
   return getAdminDashboardData();
 }
 
-// CRUD Jadwal
 function saveJadwal(kodeMk, kelas, tanggal, waktuMulai, waktuSelesai, jenisUjian) {
-  const sheet = SS.getSheetByName('JADWAL');
-  const id = 'JDW-' + new Date().getTime();
-  const cleanMk = String(kodeMk || '').trim().toUpperCase();
-  const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
-    ? String(jenisUjian).trim().toUpperCase()
-    : 'UTS';
-  const mkLabel = `${cleanMk} [${cleanJenis}]`;
-  const cleanTgl = String(tanggal || '').trim();
-  const cleanMulai = normalizeTimeHHmm(waktuMulai, 'Asia/Jakarta');
-  const cleanSelesai = normalizeTimeHHmm(waktuSelesai, 'Asia/Jakarta');
-  sheet.appendRow([
-    id,
-    mkLabel,
-    String(kelas || 'SEMUA').trim().toUpperCase(),
-    cleanTgl ? `'${cleanTgl}` : '',
-    cleanMulai ? `'${cleanMulai}` : '',
-    cleanSelesai ? `'${cleanSelesai}` : ''
-  ]);
-  return getAdminDashboardData();
-}
-
-function updateJadwal(rowIndex, kodeMk, kelas, tanggal, waktuMulai, waktuSelesai, jenisUjian) {
-  const sheet = SS.getSheetByName('JADWAL');
-  const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
-  if (rowIndex >= startDataRow) {
+  return withLock_(10000, () => {
+    const sheet = getOrCreateJadwalSheet_();
+    const id = 'JDW-' + new Date().getTime();
     const cleanMk = String(kodeMk || '').trim().toUpperCase();
     const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
       ? String(jenisUjian).trim().toUpperCase()
       : 'UTS';
-    const mkLabel = `${cleanMk} [${cleanJenis}]`;
+    const mkLabel = cleanMk.includes('[') ? cleanMk : `${cleanMk} [${cleanJenis}]`;
     const cleanTgl = String(tanggal || '').trim();
     const cleanMulai = normalizeTimeHHmm(waktuMulai, 'Asia/Jakarta');
     const cleanSelesai = normalizeTimeHHmm(waktuSelesai, 'Asia/Jakarta');
-    sheet.getRange(rowIndex, 2, 1, 5).setValues([[
+    sheet.appendRow([
+      id,
       mkLabel,
       String(kelas || 'SEMUA').trim().toUpperCase(),
       cleanTgl ? `'${cleanTgl}` : '',
       cleanMulai ? `'${cleanMulai}` : '',
       cleanSelesai ? `'${cleanSelesai}` : ''
-    ]]);
-  }
-  return getAdminDashboardData();
+    ]);
+    return getAdminDashboardData();
+  });
+}
+
+function updateJadwal(rowIndex, kodeMk, kelas, tanggal, waktuMulai, waktuSelesai, jenisUjian) {
+  return withLock_(10000, () => {
+    const sheet = getOrCreateJadwalSheet_();
+    const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
+    const targetRow = Number(rowIndex);
+    if (targetRow >= startDataRow && targetRow <= sheet.getLastRow()) {
+      const cleanMk = String(kodeMk || '').trim().toUpperCase();
+      const cleanJenis = EXAM_CATEGORIES.includes(String(jenisUjian || '').trim().toUpperCase())
+        ? String(jenisUjian).trim().toUpperCase()
+        : 'UTS';
+      const mkLabel = cleanMk.includes('[') ? cleanMk : `${cleanMk} [${cleanJenis}]`;
+      const cleanTgl = String(tanggal || '').trim();
+      const cleanMulai = normalizeTimeHHmm(waktuMulai, 'Asia/Jakarta');
+      const cleanSelesai = normalizeTimeHHmm(waktuSelesai, 'Asia/Jakarta');
+      sheet.getRange(targetRow, 2, 1, 5).setValues([[
+        mkLabel,
+        String(kelas || 'SEMUA').trim().toUpperCase(),
+        cleanTgl ? `'${cleanTgl}` : '',
+        cleanMulai ? `'${cleanMulai}` : '',
+        cleanSelesai ? `'${cleanSelesai}` : ''
+      ]]);
+    }
+    return getAdminDashboardData();
+  });
 }
 
 function deleteJadwal(rowIndex) {
-  const sheet = SS.getSheetByName('JADWAL');
-  const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
-  if (rowIndex >= startDataRow) {
-    sheet.deleteRow(rowIndex);
-  }
-  return getAdminDashboardData();
+  return withLock_(10000, () => {
+    const sheet = getOrCreateJadwalSheet_();
+    const startDataRow = getHeaderRowIndex(sheet.getDataRange().getValues()) + 2;
+    const targetRow = Number(rowIndex);
+    if (targetRow >= startDataRow && targetRow <= sheet.getLastRow()) {
+      sheet.deleteRow(targetRow);
+    }
+    return getAdminDashboardData();
+  });
 }
 
-// CRUD Hasil (mendukung hapus per baris, per mata kuliah, atau per kategori ujian: UTS/UAS/QUIZ/PENUGASAN)
 function deleteHasil(mode, rowIndex, kodeMk, jenisUjian) {
   const sheet = SS.getSheetByName('HASIL');
   const data = sheet.getDataRange().getValues();
@@ -2094,7 +2503,6 @@ function deleteHasil(mode, rowIndex, kodeMk, jenisUjian) {
   return getAdminDashboardData();
 }
 
-// CRUD Pelanggaran
 function clearPelanggaran() {
   clearPelanggaranRowsOnly();
   const sheetMhs = SS.getSheetByName('MAHASISWA');
@@ -2111,7 +2519,6 @@ function clearPelanggaran() {
   return getAdminDashboardData();
 }
 
-// CRUD Pengaturan (mendukung BATAS_PELANGGARAN terpisah dari MAX_BLOKIR)
 function updatePengaturan(adminUser, adminPass, tokenUjian, kkm, maxBlokir, batasPelanggaran) {
   const sheet = SS.getSheetByName('PENGATURAN');
   const data = sheet.getDataRange().getValues();
@@ -2152,4 +2559,243 @@ function updatePengaturan(adminUser, adminPass, tokenUjian, kkm, maxBlokir, bata
   }
 
   return getAdminDashboardData();
+}
+
+function getOrCreateAbsensi16Sheet_() {
+  let sheet = SS.getSheetByName(ABSENSI_SHEET_NAME);
+  if (!sheet) {
+    sheet = SS.insertSheet(ABSENSI_SHEET_NAME);
+    const headers = ['KEY_ABS', 'KODE_MK', 'KELAS', 'NPM', 'NAMA'];
+    for (let i = 1; i <= 16; i++) headers.push('P' + i);
+    headers.push('TOTAL_HADIR', 'UPDATED_AT');
+    sheet.appendRow(headers);
+  }
+  return sheet;
+}
+
+function getOrCreateMateri16Sheet_() {
+  let sheet = SS.getSheetByName(MATERI_SHEET_NAME);
+  if (!sheet) {
+    sheet = SS.insertSheet(MATERI_SHEET_NAME);
+    sheet.appendRow([
+      'ID_MATERI', 'TIMESTAMP', 'KODE_MK', 'PERTEMUAN',
+      'JUDUL_MATERI', 'NAMA_FILE', 'MIME_TYPE', 'DRIVE_FILE_ID', 'LINK_DOWNLOAD'
+    ]);
+  }
+  return sheet;
+}
+
+function getOrCreateMateriFolder_(kodeMk) {
+  const folders = DriveApp.getFoldersByName(MATERI_FOLDER_NAME);
+  const rootFolder = folders.hasNext() ? folders.next() : DriveApp.createFolder(MATERI_FOLDER_NAME);
+  const cleanMk = String(kodeMk || '').trim().toUpperCase();
+  if (!cleanMk) return rootFolder;
+  const subFolders = rootFolder.getFoldersByName(cleanMk);
+  return subFolders.hasNext() ? subFolders.next() : rootFolder.createFolder(cleanMk);
+}
+
+function getAbsensi16Data(kodeMk, kelas) {
+  getOrCreateAbsensi16Sheet_();
+  const cleanMk = String(kodeMk || '').trim().toUpperCase();
+  const cleanKelas = String(kelas || 'ALL').trim().toUpperCase();
+  const rows = getSheetData(ABSENSI_SHEET_NAME);
+  const mapObj = {};
+  rows.forEach(r => {
+    const rMk = String(r.KODE_MK || '').trim().toUpperCase();
+    const rKls = String(r.KELAS || '').trim().toUpperCase();
+    if (cleanMk && rMk !== cleanMk) return;
+    if (cleanKelas && cleanKelas !== 'ALL' && rKls !== cleanKelas) return;
+    const arr = [];
+    for (let i = 1; i <= 16; i++) arr.push(String(r['P' + i] || '').trim().toUpperCase());
+    mapObj[rMk + '__' + String(r.NPM || '').trim()] = arr;
+  });
+  return mapObj;
+}
+
+function saveAbsensi16Batch(payload) {
+  return withLock_(15000, () => {
+    const { kodeMk, records } = payload || {};
+    const cleanMk = String(kodeMk || '').trim().toUpperCase();
+    if (!cleanMk || !Array.isArray(records)) {
+      throw new Error('Data absensi tidak valid.');
+    }
+
+    const sheet = getOrCreateAbsensi16Sheet_();
+    const data = sheet.getDataRange().getValues();
+    const headerIdx = getHeaderRowIndex(data);
+    const rowMap = {};
+    for (let r = headerIdx + 1; r < data.length; r++) {
+      const key = String(data[r][0] || '').trim().toUpperCase();
+      if (key) rowMap[key] = r + 1;
+    }
+
+    const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
+    const updatedAt = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+
+    records.forEach(rec => {
+      const npm = String(rec.npm || '').trim();
+      if (!npm) return;
+      const nama = String(rec.nama || '-').trim();
+      const kelas = String(rec.kelas || '-').trim().toUpperCase();
+      const arr = Array.isArray(rec.pertemuan) ? rec.pertemuan.slice(0, 16) : [];
+      while (arr.length < 16) arr.push('');
+      const totalHadir = arr.filter(v => String(v).trim().toUpperCase() === 'H').length;
+      const key = cleanMk + '__' + npm;
+
+      const rowValues = [key, cleanMk, kelas, npm, nama, ...arr, totalHadir, updatedAt];
+      if (rowMap[key]) {
+        sheet.getRange(rowMap[key], 1, 1, rowValues.length).setValues([rowValues]);
+      } else {
+        sheet.appendRow(rowValues);
+      }
+    });
+
+    return { status: 'success', message: 'Absensi 16 pertemuan berhasil disimpan ke Spreadsheet.' };
+  });
+}
+
+function getMateri16List(kodeMk) {
+  getOrCreateMateri16Sheet_();
+  const cleanMk = String(kodeMk || '').trim().toUpperCase();
+  const rows = getSheetData(MATERI_SHEET_NAME);
+  return rows
+    .filter(r => !cleanMk || String(r.KODE_MK || '').trim().toUpperCase() === cleanMk)
+    .sort((a, b) => (Number(a.PERTEMUAN) || 0) - (Number(b.PERTEMUAN) || 0))
+    .map(r => {
+      const fId = String(r.DRIVE_FILE_ID || '').trim();
+      const viewUrl = fId
+        ? `https://drive.google.com/file/d/${fId}/view?usp=sharing`
+        : String(r.LINK_DOWNLOAD || '').trim();
+      const downloadUrl = fId
+        ? `https://drive.google.com/uc?export=download&id=${fId}`
+        : viewUrl;
+      return Object.assign({}, r, {
+        LINK_DOWNLOAD: viewUrl,
+        DOWNLOAD_URL: downloadUrl
+      });
+    });
+}
+
+function getMateriDownloadPayload(idOrFileId) {
+  const key = String(idOrFileId || '').trim();
+  if (!key) {
+    return { status: 'error', message: 'ID materi tidak valid.' };
+  }
+
+  const rows = getSheetData(MATERI_SHEET_NAME);
+  const found = rows.find(r =>
+    String(r.ID_MATERI || '').trim() === key ||
+    String(r.DRIVE_FILE_ID || '').trim() === key
+  );
+
+  const fileId = found ? String(found.DRIVE_FILE_ID || '').trim() : key;
+  if (!fileId) {
+    return { status: 'error', message: 'File materi tidak ditemukan.' };
+  }
+
+  try {
+    const file = DriveApp.getFileById(fileId);
+    const viewUrl = ensureFileReadable_(file);
+    const downloadUrl = `https://drive.google.com/uc?export=download&id=${fileId}`;
+    const blob = file.getBlob();
+    const bytes = blob.getBytes();
+    const maxInlineBytes = 8 * 1024 * 1024;
+
+    if (bytes.length > maxInlineBytes) {
+      return {
+        status: 'success',
+        mode: 'url_only',
+        fileName: found ? (found.NAMA_FILE || file.getName()) : file.getName(),
+        mimeType: blob.getContentType() || 'application/octet-stream',
+        viewUrl: viewUrl,
+        downloadUrl: downloadUrl
+      };
+    }
+
+    return {
+      status: 'success',
+      mode: 'base64',
+      fileName: found ? (found.NAMA_FILE || file.getName()) : file.getName(),
+      mimeType: blob.getContentType() || 'application/octet-stream',
+      base64Data: Utilities.base64Encode(bytes).replace(/[\r\n]+/g, ''),
+      viewUrl: viewUrl,
+      downloadUrl: downloadUrl
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: 'Gagal mengunduh materi dari Google Drive: ' + (err.message || String(err))
+    };
+  }
+}
+
+function uploadMateri16Admin(payload) {
+  return withLock_(20000, () => {
+    const { kodeMk, pertemuan, judul, fileName, mimeType, base64Data } = payload || {};
+    const cleanMk = String(kodeMk || '').trim().toUpperCase();
+    const pertNum = Math.max(1, Math.min(16, Number(pertemuan) || 1));
+    if (!cleanMk || !fileName || !base64Data) {
+      throw new Error('Mata kuliah, nama file, dan konten file materi wajib diisi.');
+    }
+
+    const ext = getFileExtLower_(fileName);
+    if (!ext || ALLOWED_DOC_EXTENSIONS.indexOf(ext) === -1) {
+      throw new Error('Format file .' + (ext || 'tidak diketahui') + ' tidak didukung.');
+    }
+
+    const bytes = decodeBase64ToBytes_(base64Data);
+    const maxBytes = 50 * 1024 * 1024;
+    if (!bytes || bytes.length === 0) {
+      throw new Error('Konten file materi kosong atau gagal dibaca.');
+    }
+    if (bytes.length > maxBytes) {
+      throw new Error('Ukuran file materi melebihi batas maksimal 50 MB.');
+    }
+
+    const safeName = String(fileName).replace(/[\\/:*?"<>|]+/g, '_').trim();
+    const contentType = resolveDocMimeType_(safeName, mimeType);
+    const folder = getOrCreateMateriFolder_(cleanMk);
+    const blob = Utilities.newBlob(bytes, contentType, `[${cleanMk}][P${pertNum}]_${safeName}`);
+    const driveFile = folder.createFile(blob);
+    const fileId = driveFile.getId();
+    const linkDownload = ensureFileReadable_(driveFile);
+
+    const sheet = getOrCreateMateri16Sheet_();
+    const tz = SS.getSpreadsheetTimeZone() || 'Asia/Jakarta';
+    const timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+    const idMateri = 'MAT-' + new Date().getTime();
+
+    sheet.appendRow([
+      idMateri, timestamp, cleanMk, pertNum,
+      String(judul || safeName).trim(), safeName, contentType, fileId, linkDownload
+    ]);
+
+    return {
+      status: 'success',
+      message: 'Materi Pertemuan ' + pertNum + ' berhasil diupload ke Google Drive.',
+      list: getMateri16List(cleanMk)
+    };
+  });
+}
+
+function deleteMateri16Admin(idMateri) {
+  return withLock_(10000, () => {
+    const cleanId = String(idMateri || '').trim();
+    if (!cleanId) return { status: 'error', message: 'ID materi tidak valid.' };
+
+    const sheet = getOrCreateMateri16Sheet_();
+    const data = sheet.getDataRange().getValues();
+    const headerIdx = getHeaderRowIndex(data);
+    for (let r = headerIdx + 1; r < data.length; r++) {
+      if (String(data[r][0] || '').trim() === cleanId) {
+        const fId = String(data[r][7] || '').trim();
+        if (fId) {
+          try { DriveApp.getFileById(fId).setTrashed(true); } catch (_e) {}
+        }
+        sheet.deleteRow(r + 1);
+        break;
+      }
+    }
+    return { status: 'success', message: 'Materi berhasil dihapus.' };
+  });
 }

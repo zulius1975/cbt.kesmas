@@ -1430,6 +1430,7 @@
   const MK_STUDENT_BLOCK_STORAGE_KEY = 'CBT_UNMAL_STUDENT_MK_BLOCKS_V2';
   const EXAM_SOAL_BLUEPRINT_STORAGE_KEY = 'CBT_UNMAL_EXAM_SOAL_BLUEPRINT_V1';
   const ASSIGNMENT_DOCS_STORAGE_KEY = 'CBT_UNMAL_ASSIGNMENT_DOCS_V1';
+  const EXAM_SCHEDULE_CACHE_KEY = 'CBT_UNMAL_EXAM_SCHEDULE_CACHE_V1';
 
   let adminData = {
     mahasiswa: [], mataKuliah: [], soal: [], jadwal: [], hasil: [], pelanggaran: [], pengaturan: [], kelompokTugas: [], jawabanEssay: [], partisipasiAktif: [], dokumenPenugasan: []
@@ -1437,6 +1438,56 @@
   let isPartisipasiEditMode = true;
   let charts = {};
   let tempSelectedSoalIds = new Set();
+
+  // ==================== HELPER CACHE & VALIDASI JADWAL JENIS UJIAN ====================
+  function cacheExamSchedules(jadwalList) {
+    if (Array.isArray(jadwalList)) {
+      try {
+        localStorage.setItem(EXAM_SCHEDULE_CACHE_KEY, JSON.stringify(jadwalList));
+      } catch (e) {}
+    }
+  }
+
+  function getCachedExamSchedules() {
+    if (Array.isArray(adminData.jadwal) && adminData.jadwal.length > 0) return adminData.jadwal;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(EXAM_SCHEDULE_CACHE_KEY) || '[]');
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function checkJadwalMatchesJenisUjian(kodeMk, kelasMhs, jenisUjian) {
+    const schedules = getCachedExamSchedules();
+    if (!schedules || schedules.length === 0) return { allowed: true };
+
+    const targetMk = String(kodeMk || '').trim().toUpperCase();
+    const targetKelas = String(kelasMhs || '').trim().toUpperCase();
+    const targetJenis = String(jenisUjian || 'UTS').trim().toUpperCase();
+
+    const parsedSchedules = schedules.map(j => {
+      const rawMk = String(j.KODE_MK || '').trim().toUpperCase();
+      const matchTag = rawMk.match(/\[(UTS|UAS|QUIZ|PENUGASAN)\]/i);
+      const cleanMk = rawMk.replace(/\s*\[(UTS|UAS|QUIZ|PENUGASAN)\]\s*/i, '').trim();
+      const schedJenis = j.JENIS_UJIAN
+        ? String(j.JENIS_UJIAN).trim().toUpperCase()
+        : (matchTag ? matchTag[1].toUpperCase() : '');
+      const schedKelas = String(j.KELAS || 'SEMUA').trim().toUpperCase();
+      return { cleanMk, schedJenis, schedKelas, raw: j };
+    }).filter(s => s.cleanMk === targetMk && (s.schedKelas === 'SEMUA' || s.schedKelas === targetKelas));
+
+    if (parsedSchedules.length === 0) return { allowed: true };
+
+    const exactMatch = parsedSchedules.find(s => !s.schedJenis || s.schedJenis === targetJenis);
+    if (exactMatch) return { allowed: true };
+
+    const availableTypes = [...new Set(parsedSchedules.map(s => s.schedJenis).filter(Boolean))].join(', ');
+    return {
+      allowed: false,
+      message: `Jenis ujian "${targetJenis}" untuk mata kuliah ${targetMk} tidak sesuai dengan jadwal yang dibuka. Jadwal aktif yang tersedia: ${availableTypes}.`
+    };
+  }
 
   // ==================== HELPER DOWNLOAD BLOB (UNTUK FILE HINGGA 50 MB) ====================
   function downloadDataUrlAsBlob(dataUrl, fileName) {
@@ -2027,8 +2078,18 @@
   function computeWeightedScore(scoresObj) {
     const hasUts = scoresObj.UTS !== null && scoresObj.UTS !== undefined && !Number.isNaN(Number(scoresObj.UTS));
     const hasUas = scoresObj.UAS !== null && scoresObj.UAS !== undefined && !Number.isNaN(Number(scoresObj.UAS));
-    const hasQuiz = scoresObj.QUIZ !== null && scoresObj.QUIZ !== undefined && !Number.isNaN(Number(scoresObj.QUIZ));
-    const hasTugas = scoresObj.PENUGASAN !== null && scoresObj.PENUGASAN !== undefined && !Number.isNaN(Number(scoresObj.PENUGASAN));
+    const qVals = [scoresObj.QUIZ_1, scoresObj.QUIZ_2].filter(v => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number);
+    const tVals = [scoresObj.TUGAS_1, scoresObj.TUGAS_2].filter(v => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number);
+
+    const hasQuiz = qVals.length > 0 || (scoresObj.QUIZ !== null && scoresObj.QUIZ !== undefined && !Number.isNaN(Number(scoresObj.QUIZ)));
+    const hasTugas = tVals.length > 0 || (scoresObj.PENUGASAN !== null && scoresObj.PENUGASAN !== undefined && !Number.isNaN(Number(scoresObj.PENUGASAN)));
+
+    const avgQuiz = qVals.length > 0
+      ? (qVals.reduce((a, b) => a + b, 0) / qVals.length)
+      : (scoresObj.QUIZ !== null && scoresObj.QUIZ !== undefined ? Number(scoresObj.QUIZ) : 0);
+    const avgTugas = tVals.length > 0
+      ? (tVals.reduce((a, b) => a + b, 0) / tVals.length)
+      : (scoresObj.PENUGASAN !== null && scoresObj.PENUGASAN !== undefined ? Number(scoresObj.PENUGASAN) : 0);
 
     let weightedSum = 0;
     let totalWeight = 0;
@@ -2042,9 +2103,7 @@
       totalWeight += 0.30;
     }
     if (hasQuiz || hasTugas) {
-      const qVal = hasQuiz ? Number(scoresObj.QUIZ) : 0;
-      const tVal = hasTugas ? Number(scoresObj.PENUGASAN) : 0;
-      const avgQuizTugas = (hasQuiz && hasTugas) ? ((qVal + tVal) / 2) : (hasQuiz ? qVal : tVal);
+      const avgQuizTugas = (hasQuiz && hasTugas) ? ((avgQuiz + avgTugas) / 2) : (hasQuiz ? avgQuiz : avgTugas);
       weightedSum += avgQuizTugas * 0.40;
       totalWeight += 0.40;
     }
@@ -2183,6 +2242,7 @@
           availableMK = res.mataKuliah || [];
           classPeers = Array.isArray(res.classPeers) && res.classPeers.length > 0 ? res.classPeers : [res.student];
           studentExistingGroups = Array.isArray(res.existingGroups) ? res.existingGroups : [];
+          if (Array.isArray(res.jadwal)) cacheExamSchedules(res.jadwal);
           savedStudentGroup = null;
           pendingAssignmentFilePayload = null;
           uploadedAssignmentDoc = null;
@@ -2724,6 +2784,14 @@
       return;
     }
 
+    // Validasi ketat kesesuaian Jenis Ujian dengan Jadwal yang aktif
+    const jadwalCheck = checkJadwalMatchesJenisUjian(kodeMk, currentUser.KELAS, jenisUjian);
+    if (!jadwalCheck.allowed) {
+      document.getElementById('prep-alert-msg').innerText = jadwalCheck.message;
+      document.getElementById('prep-alert-box').classList.remove('hidden');
+      return;
+    }
+
     const mkMaxViolation = getMaxViolationPerBlockForMk(kodeMk);
     const mkMaxBlock = getMaxBlockForMk(kodeMk);
     const mkBlockState = getStudentMkViolationState(currentUser.NPM, kodeMk);
@@ -2759,6 +2827,15 @@
         btn.innerText = 'Lanjut ke Ujian';
         if (res.status !== 'ready') {
           document.getElementById('prep-alert-msg').innerText = res.message;
+          document.getElementById('prep-alert-box').classList.remove('hidden');
+          return;
+        }
+
+        // Validasi ulang jika server mengembalikan jadwal aktif / jenis ujian
+        const serverJenis = String(res.jenisUjian || res.jadwalJenis || '').trim().toUpperCase();
+        if (serverJenis && serverJenis !== jenisUjian) {
+          document.getElementById('prep-alert-msg').innerText =
+            `Akses ditolak: Jadwal ujian yang aktif saat ini adalah ${serverJenis}, bukan ${jenisUjian}.`;
           document.getElementById('prep-alert-box').classList.remove('hidden');
           return;
         }
@@ -3204,6 +3281,7 @@
   function applyAdminData(data) {
     adminData = data || { mahasiswa: [], mataKuliah: [], soal: [], jadwal: [], hasil: [], pelanggaran: [], pengaturan: [], kelompokTugas: [], jawabanEssay: [], partisipasiAktif: [], dokumenPenugasan: [], uploadPenugasan: [] };
     if (!Array.isArray(adminData.partisipasiAktif)) adminData.partisipasiAktif = [];
+    if (Array.isArray(adminData.jadwal)) cacheExamSchedules(adminData.jadwal);
     if (!Array.isArray(adminData.dokumenPenugasan)) adminData.dokumenPenugasan = [];
     if (Array.isArray(adminData.uploadPenugasan) && adminData.uploadPenugasan.length > 0 && adminData.dokumenPenugasan.length === 0) {
       adminData.dokumenPenugasan = adminData.uploadPenugasan.map(u => Object.assign({}, u, {
@@ -4245,9 +4323,9 @@
         <td class="p-2.5 col-compact font-mono">${formatDateYMD(j.TANGGAL)}</td>
         <td class="p-2.5 col-compact font-mono font-bold">${formatTimeHHmm(j.WAKTU_MULAI)}</td>
         <td class="p-2.5 col-compact font-mono font-bold">${formatTimeHHmm(j.WAKTU_SELESAI)}</td>
-        <td class="p-2.5 col-compact space-x-1">
+        <td class="p-2.5 col-compact space-x-1 whitespace-nowrap">
           <button onclick="modalEditJadwal(${j._rowIndex})" class="px-2.5 py-1 rounded-lg bg-sky-100 border-sky-300 text-sky-900 text-xs font-bold" title="Edit">✏️</button>
-          <button onclick="adminDeleteJadwal(${j._rowIndex})" class="px-2.5 py-1 rounded-lg bg-rose-100 border-rose-300 text-rose-900 text-xs font-bold" title="Hapus">♻️</button>
+          <button onclick="deleteJadwalRow(${j._rowIndex})" class="px-2.5 py-1 rounded-lg bg-rose-100 border-rose-300 text-rose-900 text-xs font-bold" title="Hapus">♻️</button>
         </td>
       </tr>
     `).join('');
@@ -4255,147 +4333,93 @@
 
   function handleSaveJadwal(e) {
     e.preventDefault();
-    const mk = document.getElementById('jdw-mk').value;
-    const jenis = (document.getElementById('jdw-jenis')?.value || 'UTS').toUpperCase();
-    const kelas = document.getElementById('jdw-kelas').value;
-    const tgl = document.getElementById('jdw-tanggal').value;
+    const rawKodeMk = String(document.getElementById('jdw-mk').value || '').trim().toUpperCase();
+    const jenisUjian = String(document.getElementById('jdw-jenis')?.value || 'UTS').trim().toUpperCase();
+    const taggedKodeMk = rawKodeMk.includes('[') ? rawKodeMk : `${rawKodeMk} [${jenisUjian}]`;
+    const kelasVal = String(document.getElementById('jdw-kelas').value || 'SEMUA').trim().toUpperCase();
+    const tanggal = formatDateYMD(document.getElementById('jdw-tanggal').value);
     const mulai = formatTimeHHmm(document.getElementById('jdw-mulai').value);
     const selesai = formatTimeHHmm(document.getElementById('jdw-selesai').value);
-    google.script.run.withSuccessHandler(applyAdminData).saveJadwal(mk, kelas, tgl, mulai, selesai, jenis);
+
+    google.script.run.withSuccessHandler(applyAdminData).saveJadwal(taggedKodeMk, kelasVal, tanggal, mulai, selesai);
   }
 
   function modalEditJadwal(rowIndex) {
     const j = adminData.jadwal.find(item => item._rowIndex === rowIndex);
     if (!j) return;
 
-    const rawMk = String(j.KODE_MK || '').trim();
-    const matchJenis = rawMk.match(/\[(UTS|UAS|QUIZ|PENUGASAN)\]/i);
-    const currentMk = rawMk.replace(/\s*\[(UTS|UAS|QUIZ|PENUGASAN)\]\s*/i, '').trim().toUpperCase();
-    const currentJenis = matchJenis ? matchJenis[1].toUpperCase() : 'UTS';
-    const currentKelas = String(j.KELAS || 'SEMUA').trim().toUpperCase();
-    const currentTgl = formatDateYMD(j.TANGGAL);
-    const currentMulai = formatTimeHHmm(j.WAKTU_MULAI);
-    const currentSelesai = formatTimeHHmm(j.WAKTU_SELESAI);
+    const validMk = adminData.mataKuliah.filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL');
+    const mkOpts = validMk.map(m =>
+      `<option value="${m.KODE_MK}" ${String(m.KODE_MK) === String(j.KODE_MK) ? 'selected' : ''}>${m.KODE_MK} - ${m.NAMA_MK}</option>`
+    ).join('');
 
-    const mkOptions = document.getElementById('jdw-mk').innerHTML;
-    const kelasOptions = document.getElementById('jdw-kelas').innerHTML;
+    const kelasSet = [...new Set(
+      adminData.mahasiswa
+        .map(m => String(m.KELAS ?? '').trim().toUpperCase())
+        .filter(k => k && k !== '-')
+    )];
+    const currentKelas = String(j.KELAS ?? 'SEMUA').trim().toUpperCase();
+    if (currentKelas && currentKelas !== 'SEMUA' && !kelasSet.includes(currentKelas)) {
+      kelasSet.push(currentKelas);
+    }
+    const kelasOpts = `<option value="SEMUA" ${currentKelas === 'SEMUA' ? 'selected' : ''}>SEMUA</option>` +
+      kelasSet.map(k => `<option value="${k}" ${currentKelas === k ? 'selected' : ''}>${k}</option>`).join('');
+
+    const rawDate = formatDateYMD(j.TANGGAL);
+    const rawMulai = formatTimeHHmm(j.WAKTU_MULAI);
+    const rawSelesai = formatTimeHHmm(j.WAKTU_SELESAI);
 
     Swal.fire({
-      title: 'Edit Jadwal & Waktu Ujian',
+      title: `Edit Jadwal (${escapeHtml(j.ID_JADWAL)})`,
       html: `
-        <div class="space-y-3 text-left text-sm">
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Mata Kuliah</label>
-            <select id="swal-edit-jdw-mk" class="w-full border rounded-xl px-3 py-2 font-bold">${mkOptions}</select>
-          </div>
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Jenis Ujian</label>
-            <select id="swal-edit-jdw-jenis" class="w-full border rounded-xl px-3 py-2 font-bold uppercase">
-              <option value="UTS">UTS</option>
-              <option value="UAS">UAS</option>
-              <option value="QUIZ">QUIZ</option>
-              <option value="PENUGASAN">PENUGASAN</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Kelas</label>
-            <select id="swal-edit-jdw-kelas" class="w-full border rounded-xl px-3 py-2 font-bold uppercase">${kelasOptions}</select>
-          </div>
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Tanggal</label>
-            <input type="date" id="swal-edit-jdw-tgl" value="${currentTgl}" class="w-full border rounded-xl px-3 py-2 font-bold">
-          </div>
+        <div class="space-y-2 text-left text-sm">
+          <label class="block text-xs font-bold text-slate-600">Mata Kuliah</label>
+          <select id="ej-mk" class="w-full border p-2 rounded">${mkOpts}</select>
+          <label class="block text-xs font-bold text-slate-600">Kelas</label>
+          <select id="ej-kelas" class="w-full border p-2 rounded uppercase">${kelasOpts}</select>
+          <label class="block text-xs font-bold text-slate-600">Tanggal</label>
+          <input type="date" id="ej-tanggal" class="w-full border p-2 rounded" value="${escapeHtml(rawDate)}">
           <div class="grid grid-cols-2 gap-2">
             <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Waktu Mulai</label>
-              <input type="time" id="swal-edit-jdw-mulai" step="60" value="${currentMulai}" class="w-full border rounded-xl px-3 py-2 font-bold">
+              <label class="block text-xs font-bold text-slate-600">Waktu Mulai</label>
+              <input type="time" id="ej-mulai" step="60" class="w-full border p-2 rounded" value="${escapeHtml(rawMulai)}">
             </div>
             <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Waktu Selesai</label>
-              <input type="time" id="swal-edit-jdw-selesai" step="60" value="${currentSelesai}" class="w-full border rounded-xl px-3 py-2 font-bold">
+              <label class="block text-xs font-bold text-slate-600">Waktu Selesai</label>
+              <input type="time" id="ej-selesai" step="60" class="w-full border p-2 rounded" value="${escapeHtml(rawSelesai)}">
             </div>
           </div>
         </div>
       `,
-      didOpen: () => {
-        document.getElementById('swal-edit-jdw-mk').value = currentMk;
-        document.getElementById('swal-edit-jdw-jenis').value = currentJenis;
-        document.getElementById('swal-edit-jdw-kelas').value = currentKelas;
-      },
       showCancelButton: true,
-      confirmButtonText: 'Simpan Perubahan',
-      cancelButtonText: 'Batal',
-      preConfirm: () => {
-        const mk = document.getElementById('swal-edit-jdw-mk').value;
-        const jenis = document.getElementById('swal-edit-jdw-jenis').value;
-        const kelas = document.getElementById('swal-edit-jdw-kelas').value;
-        const tgl = document.getElementById('swal-edit-jdw-tgl').value;
-        const mulai = formatTimeHHmm(document.getElementById('swal-edit-jdw-mulai').value);
-        const selesai = formatTimeHHmm(document.getElementById('swal-edit-jdw-selesai').value);
-        if (!mk || !kelas || !tgl || !mulai || !selesai) {
-          Swal.showValidationMessage('Semua field jadwal wajib diisi!');
-          return false;
-        }
-        return { mk, kelas, tgl, mulai, selesai, jenis };
-      }
+      confirmButtonText: 'Update Jadwal',
+      preConfirm: () => ({
+        kodeMk: document.getElementById('ej-mk').value,
+        kelas: String(document.getElementById('ej-kelas').value || 'SEMUA').toUpperCase(),
+        tanggal: formatDateYMD(document.getElementById('ej-tanggal').value),
+        mulai: formatTimeHHmm(document.getElementById('ej-mulai').value),
+        selesai: formatTimeHHmm(document.getElementById('ej-selesai').value)
+      })
     }).then(r => {
-      if (!r.isConfirmed || !r.value) return;
-      const v = r.value;
-      if (typeof google.script.run.updateJadwal === 'function') {
-        google.script.run
-          .withSuccessHandler(res => {
-            applyAdminData(res);
-            Swal.fire('Berhasil', 'Jadwal ujian berhasil diperbarui.', 'success');
-          })
-          .withFailureHandler(() => {
-            google.script.run
-              .withSuccessHandler(() => {
-                google.script.run
-                  .withSuccessHandler(res => {
-                    applyAdminData(res);
-                    Swal.fire('Berhasil', 'Jadwal ujian berhasil diperbarui.', 'success');
-                  })
-                  .saveJadwal(v.mk, v.kelas, v.tgl, v.mulai, v.selesai, v.jenis);
-              })
-              .deleteJadwal(rowIndex);
-          })
-          .updateJadwal(rowIndex, v.mk, v.kelas, v.tgl, v.mulai, v.selesai, v.jenis);
-      } else {
-        google.script.run
-          .withSuccessHandler(() => {
-            google.script.run
-              .withSuccessHandler(res => {
-                applyAdminData(res);
-                Swal.fire('Berhasil', 'Jadwal ujian berhasil diperbarui.', 'success');
-              })
-              .saveJadwal(v.mk, v.kelas, v.tgl, v.mulai, v.selesai, v.jenis);
-          })
-          .deleteJadwal(rowIndex);
+      if (r.isConfirmed) {
+        google.script.run.withSuccessHandler(applyAdminData).updateJadwal(rowIndex, r.value.kodeMk, r.value.kelas, r.value.tanggal, r.value.mulai, r.value.selesai);
       }
     });
   }
 
-  function adminDeleteJadwal(rowIndex) {
+  function deleteJadwalRow(rowIndex) {
     Swal.fire({ title: 'Hapus Jadwal Ini?', icon: 'warning', showCancelButton: true }).then(r => {
       if (r.isConfirmed) google.script.run.withSuccessHandler(applyAdminData).deleteJadwal(rowIndex);
     });
   }
 
-  // --- TABLE: PARTISIPASI AKTIF MAHASISWA (14 PERTEMUAN, 0,2 POIN / CHECKLIST) ---
+  // --- TAB: PARTISIPASI AKTIF MAHASISWA (14 PERTEMUAN x 0.2 POIN) ---
   function getPartisipasiMapForMk(kodeMk) {
-    const mkUpper = String(kodeMk || '').trim().toUpperCase();
     const map = {};
-    (adminData.partisipasiAktif || []).forEach(r => {
-      if (String(r.KODE_MK || '').trim().toUpperCase() === mkUpper) {
-        const npmKey = String(r.NPM || '').trim();
-        let meetings = Array(14).fill(false);
-        for (let i = 1; i <= 14; i++) {
-          const val = r[`P${i}`];
-          if (val === true || val === 1 || String(val).toUpperCase() === 'TRUE' || String(val).toUpperCase() === 'V' || String(val).toUpperCase() === 'YA') {
-            meetings[i - 1] = true;
-          }
-        }
-        map[npmKey] = meetings;
+    const targetMk = String(kodeMk || '').trim().toUpperCase();
+    (adminData.partisipasiAktif || []).forEach(p => {
+      if (String(p.KODE_MK || '').trim().toUpperCase() === targetMk) {
+        map[String(p.NPM || '').trim()] = p;
       }
     });
     return map;
@@ -4403,16 +4427,22 @@
 
   function getCumulativePartisipasiScore(npm, kodeMk) {
     const map = getPartisipasiMapForMk(kodeMk);
-    const arr = map[String(npm || '').trim()] || [];
-    const count = arr.filter(Boolean).length;
-    return Math.round(count * 0.2 * 100) / 100;
+    const rec = map[String(npm || '').trim()];
+    if (!rec) return 0;
+    let total = 0;
+    for (let i = 1; i <= 14; i++) {
+      if (Number(rec[`P${i}`]) === 1 || rec[`P${i}`] === true || String(rec[`P${i}`]).toUpperCase() === 'TRUE') {
+        total++;
+      }
+    }
+    return Math.round(total * 0.2 * 100) / 100;
   }
 
   function togglePartisipasiEditMode() {
     isPartisipasiEditMode = !isPartisipasiEditMode;
     const btn = document.getElementById('btn-toggle-edit-partisipasi');
     if (btn) {
-      btn.innerText = isPartisipasiEditMode ? '✏️ Mode Edit: Aktif' : '🔒 Mode Edit: Terkunci';
+      btn.innerHTML = isPartisipasiEditMode ? '✏️ Mode Edit: Aktif' : '🔒 Mode Edit: Terkunci';
       btn.className = isPartisipasiEditMode
         ? 'px-4 py-2 rounded-xl bg-amber-100 border-amber-300 text-amber-900 text-xs font-bold'
         : 'px-4 py-2 rounded-xl bg-slate-200 border-slate-400 text-slate-800 text-xs font-bold';
@@ -4420,230 +4450,168 @@
     renderPartisipasiTable();
   }
 
-  function updateLocalPartisipasiCheckbox(npm, pIndex, checked) {
-    const mk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
-    if (!mk) return;
-    if (!Array.isArray(adminData.partisipasiAktif)) adminData.partisipasiAktif = [];
-
-    let rec = adminData.partisipasiAktif.find(r =>
-      String(r.KODE_MK || '').trim().toUpperCase() === mk &&
-      String(r.NPM || '').trim() === String(npm).trim()
-    );
-    const mhs = adminData.mahasiswa.find(m => String(m.NPM || '').trim() === String(npm).trim()) || {};
-    if (!rec) {
-      rec = {
-        KODE_MK: mk,
-        NPM: String(npm).trim(),
-        NAMA: String(mhs.NAMA || '-'),
-        KELAS: String(mhs.KELAS || '-'),
-        TOTAL_HADIR: 0,
-        NILAI_KUMULATIF: 0
-      };
-      for (let i = 1; i <= 14; i++) rec[`P${i}`] = 0;
-      adminData.partisipasiAktif.push(rec);
-    }
-
-    rec[`P${pIndex}`] = checked ? 1 : 0;
-    let total = 0;
-    for (let i = 1; i <= 14; i++) {
-      if (Number(rec[`P${i}`]) === 1 || rec[`P${i}`] === true || String(rec[`P${i}`]).toUpperCase() === 'TRUE') {
-        total++;
-      }
-    }
-    const kumulatif = Math.round(total * 0.2 * 100) / 100;
-    rec.TOTAL_HADIR = total;
-    rec.NILAI_KUMULATIF = kumulatif;
-
-    const safeNpm = String(npm).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const hEl = document.getElementById(`part-hadir-${safeNpm}`);
-    const sEl = document.getElementById(`part-score-${safeNpm}`);
-    if (hEl) hEl.innerText = `${total}/14`;
-    if (sEl) sEl.innerText = kumulatif.toFixed(1).replace('.', ',');
-  }
-
-  function resetSinglePartisipasi(npm) {
-    const mk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
-    if (!mk) return;
-    Swal.fire({
-      title: `Hapus/Reset Partisipasi ${npm}?`,
-      text: `Semua checklist P1–P14 mahasiswa ini pada MK ${mk} akan dikosongkan.`,
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonText: 'Ya, Reset'
-    }).then(r => {
-      if (!r.isConfirmed) return;
-      if (Array.isArray(adminData.partisipasiAktif)) {
-        const rec = adminData.partisipasiAktif.find(x =>
-          String(x.KODE_MK || '').trim().toUpperCase() === mk &&
-          String(x.NPM || '').trim() === String(npm).trim()
-        );
-        if (rec) {
-          for (let i = 1; i <= 14; i++) rec[`P${i}`] = 0;
-          rec.TOTAL_HADIR = 0;
-          rec.NILAI_KUMULATIF = 0;
-        }
-      }
-      renderPartisipasiTable();
-      savePartisipasiBatch(true);
-    });
-  }
-
   function renderPartisipasiTable() {
-    const mk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
-    const filterKelas = String(document.getElementById('filter-part-kelas')?.value || 'ALL').trim().toUpperCase();
     const tbody = document.getElementById('tbody-partisipasi');
-    const badge = document.getElementById('part-info-badge');
     if (!tbody) return;
+    const kodeMk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
+    const filterKelas = String(document.getElementById('filter-part-kelas')?.value || 'ALL').trim().toUpperCase();
+    const badgeEl = document.getElementById('part-info-badge');
 
-    if (!mk) {
-      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Pilih Mata Kuliah terlebih dahulu.</td></tr>`;
-      if (badge) badge.innerText = '0 Mahasiswa';
+    if (!kodeMk) {
+      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Belum ada mata kuliah. Tambahkan mata kuliah terlebih dahulu.</td></tr>`;
+      if (badgeEl) badgeEl.innerText = '0 Mahasiswa';
       return;
     }
 
     const students = adminData.mahasiswa.filter(m =>
       filterKelas === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === filterKelas
     );
-    if (badge) badge.innerText = `${students.length} Mahasiswa • ${mk}`;
+    if (badgeEl) badgeEl.innerText = `${students.length} Mahasiswa • ${kodeMk}`;
 
     if (students.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Tidak ada mahasiswa pada kelas ini.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Tidak ada data mahasiswa untuk kelas ini.</td></tr>`;
       return;
     }
 
-    const pMap = getPartisipasiMapForMk(mk);
-
+    const partMap = getPartisipasiMapForMk(kodeMk);
     tbody.innerHTML = students.map((m, idx) => {
       const npm = String(m.NPM || '').trim();
-      const safeNpm = npm.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const arr = pMap[npm] || Array(14).fill(false);
-      const total = arr.filter(Boolean).length;
-      const kumulatif = Math.round(total * 0.2 * 100) / 100;
+      const rec = partMap[npm] || {};
+      let countChecked = 0;
+      const cellsHtml = [];
 
-      const checksHtml = arr.map((isChecked, i) => `
-        <td class="p-1.5 col-compact">
-          <input type="checkbox" ${isChecked ? 'checked' : ''} ${isPartisipasiEditMode ? '' : 'disabled'}
-            onchange="updateLocalPartisipasiCheckbox('${escapeHtml(npm)}', ${i + 1}, this.checked)"
-            class="w-4 h-4 accent-emerald-600 cursor-pointer">
-        </td>
-      `).join('');
+      for (let i = 1; i <= 14; i++) {
+        const isChecked = Number(rec[`P${i}`]) === 1 || rec[`P${i}`] === true || String(rec[`P${i}`]).toUpperCase() === 'TRUE';
+        if (isChecked) countChecked++;
+        cellsHtml.push(`
+          <td class="p-1.5 col-compact">
+            <input type="checkbox"
+              class="part-cb-${escapeHtml(npm)} w-4 h-4 accent-emerald-600 ${isPartisipasiEditMode ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'}"
+              data-npm="${escapeHtml(npm)}"
+              data-nama="${escapeHtml(m.NAMA || '')}"
+              data-kelas="${escapeHtml(m.KELAS || '-')}"
+              data-p="${i}"
+              ${isChecked ? 'checked' : ''}
+              ${isPartisipasiEditMode ? '' : 'disabled'}
+              onchange="onPartisipasiCheckboxChange('${escapeHtml(npm)}')">
+          </td>
+        `);
+      }
 
+      const cumScore = (countChecked * 0.2).toFixed(1).replace('.', ',');
       return `
         <tr>
-          <td class="p-2 col-compact">${idx + 1}</td>
-          <td class="p-2 col-compact font-mono">${escapeHtml(npm)}</td>
-          <td class="p-2 col-nama-wide cell-left">${escapeHtml(m.NAMA || '-')}</td>
-          <td class="p-2 col-kelas">${escapeHtml(m.KELAS || '-')}</td>
-          ${checksHtml}
-          <td id="part-hadir-${safeNpm}" class="p-2 col-compact font-extrabold text-sky-800">${total}/14</td>
-          <td id="part-score-${safeNpm}" class="p-2 col-compact font-extrabold text-emerald-700">${kumulatif.toFixed(1).replace('.', ',')}</td>
-          <td class="p-2 col-compact whitespace-nowrap">
-            <button type="button" onclick="resetSinglePartisipasi('${escapeHtml(npm)}')" ${isPartisipasiEditMode ? '' : 'disabled'}
-              class="px-2 py-1 rounded-lg bg-rose-100 border-rose-300 text-rose-900 text-[11px] font-bold" title="Hapus / Reset Baris">♻️</button>
+          <td class="p-2 col-compact font-bold">${idx + 1}</td>
+          <td class="p-2 col-compact font-mono font-bold cell-left">${escapeHtml(npm)}</td>
+          <td class="p-2 col-nama-wide cell-left font-bold">${escapeHtml(m.NAMA || '-')}</td>
+          <td class="p-2 col-kelas font-bold">${escapeHtml(m.KELAS || '-')}</td>
+          ${cellsHtml.join('')}
+          <td class="p-2 col-compact font-extrabold text-sky-800" id="part-hadir-${escapeHtml(npm)}">${countChecked}/14</td>
+          <td class="p-2 col-compact font-extrabold text-emerald-700" id="part-score-${escapeHtml(npm)}">${cumScore}</td>
+          <td class="p-2 col-compact whitespace-nowrap space-x-1">
+            <button type="button" onclick="setStudentPartisipasiAll('${escapeHtml(npm)}', true)" class="px-2 py-1 rounded bg-emerald-100 border-emerald-300 text-emerald-900 text-[10px] font-bold" title="Edit / Centang Semua" ${isPartisipasiEditMode ? '' : 'disabled'}>✓ Semua</button>
+            <button type="button" onclick="setStudentPartisipasiAll('${escapeHtml(npm)}', false)" class="px-2 py-1 rounded bg-rose-100 border-rose-300 text-rose-900 text-[10px] font-bold" title="Hapus / Kosongkan Semua" ${isPartisipasiEditMode ? '' : 'disabled'}>♻️ Hapus</button>
           </td>
         </tr>
       `;
     }).join('');
   }
 
-  function savePartisipasiBatch(silent = false) {
-    const mk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
+  function onPartisipasiCheckboxChange(npm) {
+    const cbs = document.querySelectorAll(`.part-cb-${CSS.escape(npm)}`);
+    let cnt = 0;
+    cbs.forEach(cb => { if (cb.checked) cnt++; });
+    const hEl = document.getElementById(`part-hadir-${npm}`);
+    const sEl = document.getElementById(`part-score-${npm}`);
+    if (hEl) hEl.innerText = `${cnt}/14`;
+    if (sEl) sEl.innerText = (cnt * 0.2).toFixed(1).replace('.', ',');
+  }
+
+  function setStudentPartisipasiAll(npm, state) {
+    const cbs = document.querySelectorAll(`.part-cb-${CSS.escape(npm)}`);
+    cbs.forEach(cb => { cb.checked = state; });
+    onPartisipasiCheckboxChange(npm);
+  }
+
+  function savePartisipasiBatch() {
+    const kodeMk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
     const filterKelas = String(document.getElementById('filter-part-kelas')?.value || 'ALL').trim().toUpperCase();
-    if (!mk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
+    if (!kodeMk) return Swal.fire('Pilih Mata Kuliah', 'Pilih mata kuliah terlebih dahulu.', 'warning');
 
     const students = adminData.mahasiswa.filter(m =>
       filterKelas === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === filterKelas
     );
-    const pMap = getPartisipasiMapForMk(mk);
+    if (students.length === 0) return Swal.fire('Data Kosong', 'Tidak ada mahasiswa untuk disimpan.', 'info');
 
-    const rows = students.map(m => {
+    const records = students.map(m => {
       const npm = String(m.NPM || '').trim();
-      const arr = pMap[npm] || Array(14).fill(false);
-      const total = arr.filter(Boolean).length;
-      const kumulatif = Math.round(total * 0.2 * 100) / 100;
       const obj = {
-        KODE_MK: mk,
-        NPM: npm,
-        NAMA: String(m.NAMA || '-'),
-        KELAS: String(m.KELAS || '-'),
-        TOTAL_HADIR: total,
-        NILAI_KUMULATIF: kumulatif
+        kodeMk: kodeMk,
+        npm: npm,
+        nama: String(m.NAMA || ''),
+        kelas: String(m.KELAS || '-').toUpperCase(),
+        pertemuan: []
       };
       for (let i = 1; i <= 14; i++) {
-        obj[`P${i}`] = arr[i - 1] ? 1 : 0;
+        const cb = document.querySelector(`.part-cb-${CSS.escape(npm)}[data-p="${i}"]`);
+        obj.pertemuan.push(cb && cb.checked ? 1 : 0);
       }
       return obj;
     });
 
-    if (!silent) {
-      Swal.fire({ title: 'Menyimpan Partisipasi...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
-    }
-
-    if (typeof google.script.run.savePartisipasiAktifBatch === 'function') {
-      google.script.run
-        .withSuccessHandler(data => {
-          if (!silent) Swal.close();
-          if (data && data.mahasiswa) {
-            applyAdminData(data);
-          } else {
-            renderHasilTable();
-          }
-          if (!silent) {
-            Swal.fire('Tersimpan', `Data partisipasi aktif untuk ${mk} berhasil disimpan.`, 'success');
-          }
-        })
-        .withFailureHandler(err => {
-          if (!silent) Swal.close();
-          renderHasilTable();
-          Swal.fire('Error', err.message, 'error');
-        })
-        .savePartisipasiAktifBatch(mk, rows);
-    } else {
-      if (!silent) {
+    Swal.fire({ title: 'Menyimpan Partisipasi Aktif...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+    google.script.run
+      .withSuccessHandler(data => {
         Swal.close();
-        Swal.fire('Tersimpan Lokal', 'Fungsi server belum terpasang. Data tersimpan pada sesi ini.', 'info');
-      }
-      renderHasilTable();
-    }
+        if (data && data.mahasiswa) applyAdminData(data);
+        Swal.fire('Tersimpan', `Data partisipasi aktif (${kodeMk}) berhasil disimpan ke Google Sheet.`, 'success');
+      })
+      .withFailureHandler(err => {
+        Swal.close();
+        Swal.fire('Gagal Menyimpan', err.message, 'error');
+      })
+      .savePartisipasiBatch(records);
   }
 
   function exportPartisipasiExcel() {
-    const mk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
+    const kodeMk = String(document.getElementById('filter-part-mk')?.value || '').trim().toUpperCase();
     const filterKelas = String(document.getElementById('filter-part-kelas')?.value || 'ALL').trim().toUpperCase();
-    if (!mk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
-
     const students = adminData.mahasiswa.filter(m =>
       filterKelas === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === filterKelas
     );
-    const pMap = getPartisipasiMapForMk(mk);
+    if (!kodeMk || students.length === 0) {
+      return Swal.fire('Data Kosong', 'Tidak ada data partisipasi untuk diekspor.', 'info');
+    }
 
-    const exportRows = students.map((m, idx) => {
+    const partMap = getPartisipasiMapForMk(kodeMk);
+    const rows = students.map((m, idx) => {
       const npm = String(m.NPM || '').trim();
-      const arr = pMap[npm] || Array(14).fill(false);
-      const total = arr.filter(Boolean).length;
-      const kumulatif = Math.round(total * 0.2 * 100) / 100;
+      const rec = partMap[npm] || {};
       const row = {
         NO: idx + 1,
+        KODE_MK: kodeMk,
         NPM: npm,
         NAMA: m.NAMA || '-',
-        KELAS: m.KELAS || '-',
-        KODE_MK: mk
+        KELAS: m.KELAS || '-'
       };
+      let total = 0;
       for (let i = 1; i <= 14; i++) {
-        row[`P${i}`] = arr[i - 1] ? '✓' : '';
+        const ok = Number(rec[`P${i}`]) === 1 || rec[`P${i}`] === true || String(rec[`P${i}`]).toUpperCase() === 'TRUE';
+        if (ok) total++;
+        row[`P${i}`] = ok ? '✓' : '';
       }
-      row.TOTAL_HADIR = total;
-      row.NILAI_KUMULATIF = kumulatif;
+      row.JUMLAH_HADIR = total;
+      row.NILAI_KUMULATIF = Number((total * 0.2).toFixed(2));
       return row;
     });
 
-    const ws = XLSX.utils.json_to_sheet(exportRows);
+    const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Partisipasi_Aktif');
-    XLSX.writeFile(wb, `Partisipasi_Aktif_${mk}_${filterKelas}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, 'Partisipasi_14P');
+    XLSX.writeFile(wb, `Partisipasi_Aktif_${kodeMk}_${filterKelas}.xlsx`);
   }
 
-  // --- TABLE: DOKUMEN PENUGASAN TERUPLOAD ---
+  // --- TABEL DOKUMEN HASIL PENUGASAN (ADMIN) ---
   function renderDokumenPenugasanTable() {
     const tbody = document.getElementById('tbody-dokumen-penugasan');
     const counterEl = document.getElementById('tugas-dokumen-counter');
@@ -4660,42 +4628,39 @@
 
     if (counterEl) counterEl.innerText = `${docs.length} Dokumen`;
     if (docs.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" class="p-4 text-slate-500">Belum ada dokumen penugasan yang diupload mahasiswa pada filter ini.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="p-4 text-slate-500">Belum ada dokumen hasil penugasan yang diupload mahasiswa.</td></tr>`;
       return;
     }
 
     tbody.innerHTML = docs.map((d, idx) => {
       const mode = String(d.TUGAS_MODE || 'PRIBADI').toUpperCase();
-      const tipeBadge = mode === 'KELOMPOK'
-        ? `<span class="px-2 py-0.5 rounded bg-cyan-100 border border-cyan-300 text-cyan-900 text-[10px] font-bold">KELOMPOK</span>`
-        : `<span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-800 text-[10px] font-bold">PRIBADI</span>`;
-      const anggotaText = mode === 'KELOMPOK'
-        ? (d.ANGGOTA_NAMA || d.ANGGOTA_NPM || d.NAMA || '-')
-        : `${d.NAMA || '-'} (${d.NPM || '-'})`;
-      const scoreBadge = (d.NILAI_TUGAS !== '' && d.NILAI_TUGAS !== undefined && d.NILAI_TUGAS !== null)
-        ? `<span class="px-2 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 font-extrabold">${escapeHtml(d.NILAI_TUGAS)}</span>`
+      const badgeCls = mode === 'KELOMPOK'
+        ? 'bg-cyan-100 border-cyan-300 text-cyan-900'
+        : 'bg-amber-100 border-amber-300 text-amber-900';
+      const nilaiTxt = d.NILAI_TUGAS !== '' && d.NILAI_TUGAS !== undefined && d.NILAI_TUGAS !== null
+        ? `<span class="font-extrabold text-emerald-700">${escapeHtml(d.NILAI_TUGAS)}</span>`
         : `<span class="text-slate-400">Belum Dinilai</span>`;
 
       return `
         <tr>
           <td class="p-2 col-compact font-bold text-emerald-700">${escapeHtml(d.KODE_MK || '-')}</td>
-          <td class="p-2 col-kelas">${escapeHtml(d.KELAS || '-')}</td>
-          <td class="p-2 col-compact">${tipeBadge}</td>
-          <td class="p-2 col-compact font-bold text-sky-900">${escapeHtml(d.NAMA_KELOMPOK || 'PRIBADI')}</td>
-          <td class="p-2 col-nama-wide cell-left">${escapeHtml(anggotaText)}</td>
-          <td class="p-2 col-compact font-mono text-[11px]">${escapeHtml(d.FILE_NAME || 'Dokumen Tugas')}</td>
-          <td class="p-2 col-compact">${scoreBadge}</td>
+          <td class="p-2 col-kelas font-bold">${escapeHtml(d.KELAS || '-')}</td>
+          <td class="p-2 col-compact"><span class="ui-cap-bold px-2 py-0.5 rounded border text-[10px] font-bold ${badgeCls}">${escapeHtml(mode)}</span></td>
+          <td class="p-2 col-compact font-bold text-indigo-800">${escapeHtml(d.NAMA_KELOMPOK || 'PRIBADI')}</td>
+          <td class="p-2 col-nama-wide cell-left font-semibold">${escapeHtml(d.ANGGOTA_NAMA || d.NAMA || '-')}</td>
+          <td class="p-2 col-compact font-mono text-[11px]">${escapeHtml(d.FILE_NAME || '-')}</td>
+          <td class="p-2 col-compact">${nilaiTxt}</td>
           <td class="p-2 col-compact whitespace-nowrap space-x-1">
-            <button type="button" onclick="openAssignmentPreview(${idx})" class="px-2 py-1 rounded-lg bg-sky-100 border-sky-300 text-sky-900 text-[11px] font-bold">Buka</button>
-            <button type="button" onclick="modalNilaiDokumenIdx(${idx})" class="px-2 py-1 rounded-lg bg-emerald-100 border-emerald-300 text-emerald-900 text-[11px] font-bold">Beri Nilai</button>
-            <button type="button" onclick="deleteAssignmentSubmissionRow(${idx})" class="px-2 py-1 rounded-lg bg-rose-100 border-rose-300 text-rose-900 text-[11px] font-bold">♻️ Hapus</button>
+            <button type="button" onclick="openAssignmentDocPreview(${idx})" class="px-2 py-1 rounded bg-sky-100 border-sky-300 text-sky-900 text-[10px] font-bold">Buka File</button>
+            <button type="button" onclick="gradeAssignmentDocByIndex(${idx})" class="px-2 py-1 rounded bg-emerald-100 border-emerald-300 text-emerald-900 text-[10px] font-bold">Beri Nilai</button>
+            <button type="button" onclick="deleteAssignmentSubmissionRow(${idx})" class="px-2 py-1 rounded bg-rose-100 border-rose-300 text-rose-900 text-[10px] font-bold" title="Hapus Dokumen & Nilai">♻️</button>
           </td>
         </tr>
       `;
     }).join('');
   }
 
-  function openAssignmentPreview(idx) {
+  function openAssignmentDocPreview(idx) {
     const fMk = String(document.getElementById('filter-hasil-mk')?.value || 'ALL').trim().toUpperCase();
     const fKelas = String(document.getElementById('filter-hasil-kelas')?.value || 'ALL').trim().toUpperCase();
     const docs = getMergedAssignmentDocs().filter(d => {
@@ -4703,20 +4668,22 @@
       const klsOk = fKelas === 'ALL' || String(d.KELAS || '').trim().toUpperCase() === fKelas;
       return mkOk && klsOk;
     });
-    const doc = docs[idx];
-    if (!doc) return;
-    const href = doc.fileUrl || doc.fileDataUrl || getSessionFilePreview(doc.id || makeAssignmentDocCacheKey(doc));
+    const d = docs[idx];
+    if (!d) return;
+
+    const href = d.fileUrl || d.fileDataUrl || getSessionFilePreview(d.id || makeAssignmentDocCacheKey(d));
     if (!href) {
-      return Swal.fire('Tautan Tidak Tersedia', 'Dokumen tersimpan pada metadata server tanpa tautan pratinjau langsung.', 'info');
+      return Swal.fire('File Tidak Tersedia', 'Tautan file belum tersimpan di server atau sesi ini.', 'info');
     }
+
     if (String(href).startsWith('data:')) {
-      downloadDataUrlAsBlob(href, doc.FILE_NAME || 'dokumen_penugasan');
+      downloadDataUrlAsBlob(href, d.FILE_NAME || 'dokumen_penugasan');
     } else {
       window.open(href, '_blank', 'noopener,noreferrer');
     }
   }
 
-  function modalNilaiDokumenIdx(idx) {
+  function gradeAssignmentDocByIndex(idx) {
     const fMk = String(document.getElementById('filter-hasil-mk')?.value || 'ALL').trim().toUpperCase();
     const fKelas = String(document.getElementById('filter-hasil-kelas')?.value || 'ALL').trim().toUpperCase();
     const docs = getMergedAssignmentDocs().filter(d => {
@@ -4724,75 +4691,59 @@
       const klsOk = fKelas === 'ALL' || String(d.KELAS || '').trim().toUpperCase() === fKelas;
       return mkOk && klsOk;
     });
-    const doc = docs[idx];
-    if (!doc) return;
+    const d = docs[idx];
+    if (!d) return;
 
-    const mode = String(doc.TUGAS_MODE || 'PRIBADI').toUpperCase();
-    const targetNpms = (mode === 'KELOMPOK' && doc.ANGGOTA_NPM)
-      ? String(doc.ANGGOTA_NPM).split(',').map(x => x.trim()).filter(Boolean)
-      : [String(doc.NPM || '').trim()].filter(Boolean);
+    const mode = String(d.TUGAS_MODE || 'PRIBADI').toUpperCase();
+    const targetNpms = String(d.ANGGOTA_NPM || d.NPM || '')
+      .split(',')
+      .map(x => x.trim())
+      .filter(Boolean);
 
     Swal.fire({
-      title: `Beri Nilai Dokumen Penugasan`,
+      title: `Nilai Dokumen (${escapeHtml(d.NAMA_KELOMPOK || 'PRIBADI')})`,
       html: `
         <div class="text-left text-xs space-y-2">
-          <p><strong>Mata Kuliah:</strong> ${escapeHtml(doc.KODE_MK || '-')}</p>
-          <p><strong>Tipe / Kelompok:</strong> ${escapeHtml(mode)} ${mode === 'KELOMPOK' ? `(${escapeHtml(doc.NAMA_KELOMPOK || '-')})` : ''}</p>
-          <p><strong>File:</strong> ${escapeHtml(doc.FILE_NAME || '-')}</p>
-          <p><strong>Penerima Nilai:</strong> ${escapeHtml(doc.ANGGOTA_NAMA || doc.NAMA || targetNpms.join(', '))}</p>
-          <label class="block font-bold text-slate-700 pt-2">Nilai Penugasan (0 - 100):</label>
-          <input id="swal-doc-nilai" type="number" min="0" max="100" value="${escapeHtml(doc.NILAI_TUGAS || 85)}" class="w-full border p-2 rounded font-bold text-center text-base">
+          <p><strong>Mata Kuliah:</strong> ${escapeHtml(d.KODE_MK)} | <strong>Kelas:</strong> ${escapeHtml(d.KELAS)}</p>
+          <p><strong>File:</strong> ${escapeHtml(d.FILE_NAME)}</p>
+          <p><strong>Penerima Nilai (${mode}):</strong> ${escapeHtml(d.ANGGOTA_NAMA || d.NAMA)}</p>
+          <label class="block font-bold text-emerald-800 pt-2">Nilai Penugasan (0 - 100)</label>
+          <input id="swal-doc-score" type="number" min="0" max="100" step="0.5" class="swal2-input !m-0 !w-full" value="${escapeHtml(d.NILAI_TUGAS !== '' && d.NILAI_TUGAS !== undefined ? d.NILAI_TUGAS : 85)}">
         </div>
       `,
       showCancelButton: true,
       confirmButtonText: 'Simpan Nilai ke Hasil Ujian',
-      preConfirm: () => {
-        const val = Number(document.getElementById('swal-doc-nilai').value);
-        if (Number.isNaN(val) || val < 0 || val > 100) {
-          Swal.showValidationMessage('Masukkan nilai antara 0 sampai 100.');
-          return false;
-        }
-        return val;
-      }
+      preConfirm: () => Number(document.getElementById('swal-doc-score').value)
     }).then(r => {
-      if (!r.isConfirmed) return;
-      const nilai = r.value;
-      doc.NILAI_TUGAS = nilai;
-      upsertLocalAssignmentDoc(doc);
-      renderDokumenPenugasanTable();
+      if (!r.isConfirmed || Number.isNaN(r.value)) return;
+      const scoreVal = Math.max(0, Math.min(100, r.value));
+      d.NILAI_TUGAS = scoreVal;
+      upsertLocalAssignmentDoc(d);
 
       Swal.fire({ title: 'Menyimpan Nilai Penugasan...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
-
-      if (mode === 'KELOMPOK' && typeof google.script.run.saveGroupScore === 'function') {
-        google.script.run
-          .withSuccessHandler(data => {
-            Swal.close();
-            if (data && data.mahasiswa) applyAdminData(data);
-            else renderHasilTable();
-            Swal.fire('Berhasil', `Nilai ${nilai} berhasil disimpan untuk kelompok ${doc.NAMA_KELOMPOK}.`, 'success');
-          })
-          .withFailureHandler(err => {
-            Swal.close();
-            Swal.fire('Error', err.message, 'error');
-          })
-          .saveGroupScore(doc.KODE_MK, doc.KELAS, doc.NAMA_KELOMPOK, nilai, targetNpms);
-      } else if (typeof google.script.run.saveGroupScore === 'function') {
-        google.script.run
-          .withSuccessHandler(data => {
-            Swal.close();
-            if (data && data.mahasiswa) applyAdminData(data);
-            else renderHasilTable();
-            Swal.fire('Berhasil', `Nilai ${nilai} berhasil disimpan untuk ${doc.NAMA || doc.NPM}.`, 'success');
-          })
-          .withFailureHandler(err => {
-            Swal.close();
-            Swal.fire('Error', err.message, 'error');
-          })
-          .saveGroupScore(doc.KODE_MK, doc.KELAS, 'PRIBADI', nilai, targetNpms);
-      } else {
-        Swal.close();
-        Swal.fire('Tersimpan Lokal', 'Nilai disimpan di pratinjau lokal.', 'info');
-      }
+      google.script.run
+        .withSuccessHandler(data => {
+          Swal.close();
+          if (data && data.mahasiswa) applyAdminData(data);
+          else {
+            renderDokumenPenugasanTable();
+            renderHasilTable();
+          }
+          Swal.fire('Tersimpan', `Nilai ${scoreVal} berhasil diberikan untuk ${mode === 'KELOMPOK' ? d.NAMA_KELOMPOK : d.NAMA}.`, 'success');
+        })
+        .withFailureHandler(err => {
+          Swal.close();
+          renderDokumenPenugasanTable();
+          Swal.fire('Peringatan', err.message || 'Gagal sinkron ke server, nilai tersimpan lokal.', 'warning');
+        })
+        .saveGroupAssignmentScore({
+          kodeMk: d.KODE_MK,
+          kelas: d.KELAS,
+          namaKelompok: d.NAMA_KELOMPOK || 'PRIBADI',
+          nilai: scoreVal,
+          members: targetNpms,
+          docRowIndex: d._rowIndex || 0
+        });
     });
   }
 
@@ -4800,520 +4751,606 @@
     renderDokumenPenugasanTable();
     const docs = getMergedAssignmentDocs();
     if (docs.length === 0) {
-      return Swal.fire('Belum Ada Dokumen', 'Belum ada mahasiswa yang mengupload dokumen penugasan.', 'info');
+      return Swal.fire('Belum Ada Dokumen', 'Belum ada dokumen penugasan yang diupload oleh mahasiswa.', 'info');
     }
-    const opts = docs.map((d, i) =>
-      `<option value="${i}">${escapeHtml(d.KODE_MK)} | ${escapeHtml(d.NAMA_KELOMPOK || 'PRIBADI')} | ${escapeHtml(d.FILE_NAME || 'Dokumen')}</option>`
-    ).join('');
-    Swal.fire({
-      title: 'Pilih Dokumen Penugasan',
-      html: `<select id="swal-pick-doc" class="w-full border p-2.5 rounded text-sm font-bold">${opts}</select>`,
-      showCancelButton: true,
-      confirmButtonText: 'Beri Nilai',
-      showDenyButton: true,
-      denyButtonText: 'Buka Dokumen'
-    }).then(r => {
-      const idx = Number(document.getElementById('swal-pick-doc')?.value || 0);
-      if (r.isDenied) openAssignmentPreview(idx);
-      if (r.isConfirmed) modalNilaiDokumenIdx(idx);
-    });
-  }
-
-  // --- HELPER: GABUNG HASIL PER MAHASISWA + NILAI PARTISIPASI KUMULATIF (Σ) ---
-  function getCombinedHasilRows(filterMk, filterKelas, filterJenis, filterStatus) {
-    const kkmRow = adminData.pengaturan.find(p => String(p.KEY).toUpperCase() === 'KKM');
-    const kkm = kkmRow ? Number(kkmRow.VALUE) : 70;
-
-    const validMkCodes = adminData.mataKuliah
-      .map(m => String(m.KODE_MK || '').trim().toUpperCase())
-      .filter(k => k && k !== 'TOTAL');
-
-    const hasilByMhsMk = {};
-    adminData.hasil.forEach(h => {
-      const parsed = parseHasilMkAndCat(h.KODE_MK, h.JENIS_UJIAN);
-      const npmKey = String(h.NPM ?? '').trim();
-      const mkKey = parsed.kodeMk;
-      if (!npmKey || !mkKey) return;
-
-      const pairKey = `${npmKey}__${mkKey}`;
-      if (!hasilByMhsMk[pairKey]) {
-        hasilByMhsMk[pairKey] = {
-          hasHasil: true,
-          NPM: npmKey,
-          NAMA: h.NAMA || '-',
-          KELAS: String(h.KELAS || '-').trim().toUpperCase(),
-          KODE_MK: mkKey,
-          scores: { UTS: null, UAS: null, QUIZ: null, PENUGASAN: null },
-          latestRow: h
-        };
-      }
-      hasilByMhsMk[pairKey].scores[parsed.kategori] = Number(h.NILAI ?? 0);
-      hasilByMhsMk[pairKey].latestRow = h;
-    });
-
-    const targetMkList = filterMk === 'ALL'
-      ? (validMkCodes.length > 0 ? validMkCodes : [...new Set(Object.values(hasilByMhsMk).map(x => x.KODE_MK))])
-      : [filterMk.toUpperCase()];
-
-    const filteredMhs = adminData.mahasiswa.filter(m =>
-      filterKelas === 'ALL' || String(m.KELAS ?? '').trim().toUpperCase() === filterKelas
-    );
-
-    const allRows = [];
-
-    filteredMhs.forEach(m => {
-      const npmKey = String(m.NPM ?? '').trim();
-      targetMkList.forEach(mkCode => {
-        const pairKey = `${npmKey}__${mkCode}`;
-        const entry = hasilByMhsMk[pairKey];
-        const partScore = getCumulativePartisipasiScore(npmKey, mkCode);
-
-        if (entry) {
-          const baseAvg = computeWeightedScore(entry.scores);
-          const avgScore = baseAvg !== null ? Math.round((baseAvg + partScore) * 100) / 100 : (partScore > 0 ? partScore : 0);
-          const latestStatus = String(entry.latestRow?.STATUS_LULUS || '').toUpperCase();
-          const hasAllScores = entry.scores.UTS !== null || entry.scores.UAS !== null || entry.scores.QUIZ !== null || entry.scores.PENUGASAN !== null;
-          const finalStatus = latestStatus === 'MENUNGGU_ESSAY'
-            ? 'MENUNGGU_ESSAY'
-            : (hasAllScores ? (avgScore >= kkm ? 'LULUS' : 'REMEDIAL') : 'BELUM UJIAN');
-
-          const row = {
-            hasHasil: true,
-            _rowIndex: entry.latestRow?._rowIndex || 0,
-            TIMESTAMP: entry.latestRow?.TIMESTAMP || '-',
-            NPM: m.NPM ?? entry.NPM,
-            NAMA: m.NAMA ?? entry.NAMA,
-            KELAS: m.KELAS ?? entry.KELAS,
-            KODE_MK: mkCode,
-            UTS: entry.scores.UTS,
-            UAS: entry.scores.UAS,
-            QUIZ: entry.scores.QUIZ,
-            PENUGASAN: entry.scores.PENUGASAN,
-            PARTISIPASI: partScore,
-            NILAI_AKHIR: avgScore,
-            NILAI: avgScore,
-            STATUS_LULUS: finalStatus
-          };
-
-          if (filterJenis !== 'ALL') {
-            if (row[filterJenis] === null || row[filterJenis] === undefined) return;
-          }
-          if (filterStatus === 'BELUM') return;
-          allRows.push(row);
-        } else {
-          if (filterJenis !== 'ALL' || filterStatus === 'SUDAH') return;
-          allRows.push({
-            hasHasil: false,
-            _rowIndex: 0,
-            TIMESTAMP: '-',
-            NPM: m.NPM ?? '-',
-            NAMA: m.NAMA ?? '-',
-            KELAS: m.KELAS ?? '-',
-            KODE_MK: mkCode || '-',
-            UTS: null,
-            UAS: null,
-            QUIZ: null,
-            PENUGASAN: null,
-            PARTISIPASI: partScore,
-            NILAI_AKHIR: partScore > 0 ? partScore : null,
-            NILAI: partScore > 0 ? partScore : '-',
-            STATUS_LULUS: 'BELUM UJIAN'
-          });
-        }
-      });
-    });
-
-    return allRows;
+    const targetEl = document.getElementById('tbody-dokumen-penugasan');
+    if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    Swal.fire('Daftar Dokumen Siap', `Ditemukan ${docs.length} dokumen penugasan. Gunakan tombol "Buka File" dan "Beri Nilai" pada tabel dokumen di atas tabel rekap nilai.`, 'info');
   }
 
   // --- TABLE: HASIL UJIAN ---
-  function renderHasilTable() {
-    renderDokumenPenugasanTable();
-
+  function getMergedHasilRows() {
     const filterMk = document.getElementById('filter-hasil-mk').value || 'ALL';
     const filterKelas = document.getElementById('filter-hasil-kelas').value || 'ALL';
     const filterJenis = document.getElementById('filter-hasil-jenis')?.value || 'ALL';
     const filterStatus = document.getElementById('filter-hasil-status')?.value || 'ALL';
-    const groupMode = document.getElementById('filter-hasil-group-mode')?.value || 'BY_MK';
-    const container = document.getElementById('hasil-container');
 
-    const rows = getCombinedHasilRows(filterMk, filterKelas, filterJenis, filterStatus);
+    const students = adminData.mahasiswa.filter(m =>
+      filterKelas === 'ALL' || String(m.KELAS ?? '').trim().toUpperCase() === filterKelas
+    );
+
+    const hasilRaw = adminData.hasil.filter(h => {
+      const parsed = parseHasilMkAndCat(h.KODE_MK, h.JENIS_UJIAN);
+      const mkMatch = filterMk === 'ALL' || parsed.kodeMk === filterMk.toUpperCase();
+      const klsMatch = filterKelas === 'ALL' || String(h.KELAS ?? '').trim().toUpperCase() === filterKelas;
+      const jenisMatch = filterJenis === 'ALL' || parsed.kategori === filterJenis;
+      return mkMatch && klsMatch && jenisMatch;
+    });
+
+    const mkList = filterMk === 'ALL'
+      ? [...new Set([
+          ...adminData.mataKuliah.filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL').map(m => String(m.KODE_MK).trim().toUpperCase()),
+          ...hasilRaw.map(h => parseHasilMkAndCat(h.KODE_MK, h.JENIS_UJIAN).kodeMk)
+        ])].filter(Boolean)
+      : [filterMk.toUpperCase()];
+
+    const aggMap = {};
+    const ensureEntry = (kodeMk, npm, nama, kelas) => {
+      const key = `${kodeMk}||${npm}`;
+      if (!aggMap[key]) {
+        aggMap[key] = {
+          KODE_MK: kodeMk,
+          NPM: npm,
+          NAMA: nama,
+          KELAS: kelas,
+          UTS: null,
+          UAS: null,
+          QUIZ: null,
+          QUIZ_1: null,
+          QUIZ_2: null,
+          PENUGASAN: null,
+          TUGAS_1: null,
+          TUGAS_2: null,
+          ROW_IDS: { UTS: 0, UAS: 0, QUIZ: 0, QUIZ_1: 0, QUIZ_2: 0, PENUGASAN: 0, TUGAS_1: 0, TUGAS_2: 0 },
+          JML_PELANGGARAN: 0,
+          hasHasil: false,
+          hasPendingEssay: false,
+          STATUS_LULUS: 'BELUM UJIAN',
+          NILAI_AKHIR: null
+        };
+      }
+      return aggMap[key];
+    };
+
+    const mhsMap = {};
+    adminData.mahasiswa.forEach(m => { mhsMap[String(m.NPM).trim()] = m; });
+
+    students.forEach(m => {
+      const npm = String(m.NPM ?? '').trim();
+      mkList.forEach(mk => {
+        ensureEntry(mk, npm, m.NAMA ?? '-', m.KELAS ?? '-');
+      });
+    });
+
+    hasilRaw.forEach(h => {
+      const parsed = parseHasilMkAndCat(h.KODE_MK, h.JENIS_UJIAN);
+      const npm = String(h.NPM ?? '').trim();
+      const refMhs = mhsMap[npm] || {};
+      const entry = ensureEntry(parsed.kodeMk, npm, h.NAMA ?? refMhs.NAMA ?? '-', h.KELAS ?? refMhs.KELAS ?? '-');
+      entry.hasHasil = true;
+      const nilaiNum = Number(h.NILAI);
+
+      if (parsed.kategori === 'QUIZ') {
+        if (entry.QUIZ_1 === null) {
+          entry.QUIZ_1 = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+          entry.ROW_IDS.QUIZ_1 = h._rowIndex;
+        } else {
+          entry.QUIZ_2 = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+          entry.ROW_IDS.QUIZ_2 = h._rowIndex;
+        }
+        entry.QUIZ = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+        entry.ROW_IDS.QUIZ = h._rowIndex;
+      } else if (parsed.kategori === 'PENUGASAN') {
+        if (entry.TUGAS_1 === null) {
+          entry.TUGAS_1 = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+          entry.ROW_IDS.TUGAS_1 = h._rowIndex;
+        } else {
+          entry.TUGAS_2 = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+          entry.ROW_IDS.TUGAS_2 = h._rowIndex;
+        }
+        entry.PENUGASAN = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+        entry.ROW_IDS.PENUGASAN = h._rowIndex;
+      } else {
+        entry[parsed.kategori] = Number.isNaN(nilaiNum) ? 0 : nilaiNum;
+        entry.ROW_IDS[parsed.kategori] = h._rowIndex;
+      }
+
+      if (String(h.STATUS_LULUS || '').toUpperCase() === 'MENUNGGU_ESSAY') {
+        entry.hasPendingEssay = true;
+      }
+      entry.JML_PELANGGARAN = Math.max(entry.JML_PELANGGARAN, Number(h.JML_PELANGGARAN) || 0);
+    });
+
+    const kkmVal = Number((adminData.pengaturan.find(p => String(p.KEY).toUpperCase() === 'KKM') || {}).VALUE) || 70;
+    const merged = Object.values(aggMap).map(entry => {
+      const partAktif = getCumulativePartisipasiScore(entry.NPM, entry.KODE_MK);
+      const baseScore = computeWeightedScore(entry);
+      entry.PARTISIPASI_AKTIF = partAktif;
+      entry.NILAI_AKHIR = baseScore !== null ? Math.round(Math.min(100, baseScore + partAktif) * 100) / 100 : (partAktif > 0 ? partAktif : null);
+      if (entry.hasHasil) {
+        if (entry.hasPendingEssay) {
+          entry.STATUS_LULUS = 'MENUNGGU_ESSAY';
+        } else {
+          entry.STATUS_LULUS = (entry.NILAI_AKHIR !== null && entry.NILAI_AKHIR >= kkmVal) ? 'LULUS' : 'REMEDIAL';
+        }
+      } else {
+        entry.STATUS_LULUS = 'BELUM UJIAN';
+      }
+      return entry;
+    });
+
+    return merged.filter(r => {
+      if (filterStatus === 'SUDAH') return r.hasHasil;
+      if (filterStatus === 'BELUM') return !r.hasHasil;
+      return true;
+    }).sort((a, b) => a.KODE_MK.localeCompare(b.KODE_MK) || String(a.KELAS).localeCompare(String(b.KELAS)) || String(a.NAMA).localeCompare(String(b.NAMA)));
+  }
+
+  function formatCellScore(val) {
+    if (val === null || val === undefined || val === '') return `<span class="text-slate-400">-</span>`;
+    return `<span class="font-bold text-slate-900">${val}</span>`;
+  }
+
+  function renderHasilTable() {
+    renderDokumenPenugasanTable();
+    const container = document.getElementById('hasil-container');
+    const groupMode = document.getElementById('filter-hasil-group-mode')?.value || 'BY_MK';
+    const rows = getMergedHasilRows();
 
     if (rows.length === 0) {
-      container.innerHTML = `<div class="dark-glass-panel p-6 text-center text-slate-500 text-sm">Tidak ada data mahasiswa/nilai sesuai filter yang dipilih.</div>`;
+      container.innerHTML = `<div class="dark-glass-panel p-6 text-center text-slate-500">Belum ada data hasil ujian / mahasiswa sesuai filter.</div>`;
       return;
     }
 
-    const fmtVal = (v) => (v === null || v === undefined || v === '-') ? '-' : escapeHtml(v);
-    const fmtPart = (v) => {
-      const num = Number(v) || 0;
-      return num > 0 ? num.toFixed(1).replace('.', ',') : '-';
-    };
-    const renderRowsHtml = (list) => list.map(h => `
-      <tr>
-        <td class="col-compact font-mono">${escapeHtml(h.NPM)}</td>
-        <td class="col-nama-wide cell-left">${escapeHtml(h.NAMA)}</td>
-        <td class="col-kelas">${escapeHtml(h.KELAS)}</td>
-        <td class="col-compact text-emerald-700">${escapeHtml(h.KODE_MK)}</td>
-        <td class="col-compact font-bold">${fmtVal(h.UTS)}</td>
-        <td class="col-compact font-bold">${fmtVal(h.UAS)}</td>
-        <td class="col-compact font-bold">${fmtVal(h.QUIZ)}</td>
-        <td class="col-compact font-bold">${fmtVal(h.PENUGASAN)}</td>
-        <td class="col-sigma font-extrabold text-orange-700">${fmtPart(h.PARTISIPASI)}</td>
-        <td class="col-compact font-extrabold text-sky-800">${h.NILAI_AKHIR !== null ? h.NILAI_AKHIR : '-'}</td>
-        <td class="col-compact">${formatHasilStatusSymbol(h)}</td>
-        <td class="col-compact">${h.hasHasil && h._rowIndex ? `<button onclick="deleteSingleHasil(${h._rowIndex})" class="px-1.5 py-0.5 rounded bg-rose-100 border-rose-300 text-rose-900 text-[10px] font-bold" title="Hapus">♻️</button>` : '-'}</td>
-      </tr>
-    `).join('');
+    const renderGroupRows = (groupRows) => groupRows.map(h => {
+      const partVal = Number(h.PARTISIPASI_AKTIF || 0);
+      const partDisplay = partVal > 0 ? `<span class="font-extrabold text-orange-700">${partVal.toFixed(1).replace('.', ',')}</span>` : `<span class="text-slate-400">0</span>`;
+      const actionHtml = h.hasHasil
+        ? `<div class="inline-flex items-center justify-center gap-1">
+             <button onclick='modalEditHasilComposite(${JSON.stringify({ kodeMk: h.KODE_MK, npm: h.NPM, nama: h.NAMA, kelas: h.KELAS, UTS: h.UTS, UAS: h.UAS, QUIZ_1: h.QUIZ_1, QUIZ_2: h.QUIZ_2, TUGAS_1: h.TUGAS_1, TUGAS_2: h.TUGAS_2, ROW_IDS: h.ROW_IDS }).replace(/'/g, "&apos;")})' class="px-1.5 py-0.5 rounded bg-sky-100 border-sky-300 text-sky-900 text-[10px] font-bold" title="Edit Nilai">✏️</button>
+             <button onclick='deleteHasilComposite(${JSON.stringify(Object.values(h.ROW_IDS).filter(id => id > 0))})' class="px-1.5 py-0.5 rounded bg-rose-100 border-rose-300 text-rose-900 text-[10px] font-bold" title="Hapus">♻️</button>
+           </div>`
+        : `<button onclick="modalEditHasilComposite({ kodeMk: '${escapeHtml(h.KODE_MK)}', npm: '${escapeHtml(h.NPM)}', nama: '${escapeHtml(h.NAMA)}', kelas: '${escapeHtml(h.KELAS)}', UTS: null, UAS: null, QUIZ_1: null, QUIZ_2: null, TUGAS_1: null, TUGAS_2: null, ROW_IDS: {} })" class="px-1.5 py-0.5 rounded bg-emerald-100 border-emerald-300 text-emerald-900 text-[10px] font-bold" title="Input Nilai">+ Isi</button>`;
 
-    const tableHeader = `
+      return `
+        <tr>
+          <td class="col-compact font-mono">${h.NPM ?? '-'}</td>
+          <td class="col-nama-wide cell-left">${h.NAMA ?? '-'}</td>
+          <td class="col-kelas">${h.KELAS ?? '-'}</td>
+          <td class="col-compact">${formatCellScore(h.UTS)}</td>
+          <td class="col-compact">${formatCellScore(h.UAS)}</td>
+          <td class="col-compact">${formatCellScore(h.QUIZ_1)}</td>
+          <td class="col-compact">${formatCellScore(h.QUIZ_2)}</td>
+          <td class="col-compact">${formatCellScore(h.TUGAS_1)}</td>
+          <td class="col-compact">${formatCellScore(h.TUGAS_2)}</td>
+          <td class="col-compact">${partDisplay}</td>
+          <td class="col-sigma font-extrabold text-emerald-700">${formatCellScore(h.NILAI_AKHIR)}</td>
+          <td class="col-compact">${formatHasilStatusSymbol(h)}</td>
+          <td class="col-compact whitespace-nowrap">${actionHtml}</td>
+        </tr>
+      `;
+    }).join('');
+
+    const tableHeaderHtml = `
       <thead>
         <tr>
           <th class="col-compact">NPM</th>
-          <th class="col-nama-wide">Nama</th>
-          <th class="col-kelas">Kls</th>
-          <th class="col-compact">MK</th>
-          <th class="col-compact">UTS (30%)</th>
-          <th class="col-compact">UAS (30%)</th>
-          <th class="col-compact">QUIZ</th>
-          <th class="col-compact">TUGAS</th>
-          <th class="col-sigma" title="Nilai Kumulatif Partisipasi Aktif">&Sigma;</th>
-          <th class="col-compact">Akhir</th>
-          <th class="col-compact">St</th>
-          <th class="col-compact">Aksi</th>
+          <th class="col-nama-wide">NAMA</th>
+          <th class="col-kelas">KLS</th>
+          <th class="col-compact">UTS</th>
+          <th class="col-compact">UAS</th>
+          <th class="col-compact">QUIZ 1</th>
+          <th class="col-compact">QUIZ 2</th>
+          <th class="col-compact">TUGAS 1</th>
+          <th class="col-compact">TUGAS 2</th>
+          <th class="col-compact" title="Partisipasi Aktif Kumulatif (0,2/pertemuan)">AKTIF</th>
+          <th class="col-sigma" title="Nilai Akhir (Berbobot + Partisipasi Aktif)">&Sigma;</th>
+          <th class="col-compact" title="Status Ujian">ST</th>
+          <th class="col-compact">AKSI</th>
         </tr>
-      </thead>`;
+      </thead>
+    `;
 
     if (groupMode === 'COMBINED') {
+      const totalSudah = rows.filter(r => r.hasHasil).length;
+      const totalBelum = rows.length - totalSudah;
       container.innerHTML = `
-        <div class="dark-glass-panel w-full overflow-x-auto">
+        <div class="dark-glass-panel overflow-x-auto">
+          <div class="px-4 py-3 border-b border-slate-300 flex flex-wrap items-center justify-between gap-2 bg-slate-100">
+            <h3 class="text-sm font-extrabold text-emerald-800">Rekap Gabungan Semua Mata Kuliah</h3>
+            <span class="ui-cap-bold text-[11px] font-bold text-slate-700">Total: ${rows.length} | Sudah: ${totalSudah} | Belum: ${totalBelum}</span>
+          </div>
           <table class="data-grid hasil-grid">
-            ${tableHeader}
-            <tbody>${renderRowsHtml(rows)}</tbody>
+            ${tableHeaderHtml}
+            <tbody>${renderGroupRows(rows)}</tbody>
           </table>
-        </div>`;
+        </div>
+      `;
       return;
     }
 
     const grouped = {};
     rows.forEach(r => {
-      const key = String(r.KODE_MK || '-').trim().toUpperCase();
-      if (!grouped[key]) grouped[key] = [];
-      grouped[key].push(r);
+      const mkKey = String(r.KODE_MK || '-').trim().toUpperCase();
+      if (!grouped[mkKey]) grouped[mkKey] = [];
+      grouped[mkKey].push(r);
     });
 
-    container.innerHTML = Object.keys(grouped).map(mkKey => {
+    const mkKeys = Object.keys(grouped).sort();
+    container.innerHTML = mkKeys.map(mkKey => {
       const mkObj = adminData.mataKuliah.find(m => String(m.KODE_MK).trim().toUpperCase() === mkKey);
-      const mkTitle = mkObj ? `${mkKey} - ${mkObj.NAMA_MK}` : mkKey;
-      const list = grouped[mkKey];
-      const sudahCnt = list.filter(x => x.hasHasil).length;
-      const belumCnt = list.length - sudahCnt;
+      const mkName = mkObj ? mkObj.NAMA_MK : '';
+      const grpRows = grouped[mkKey];
+      const sudahCount = grpRows.filter(r => r.hasHasil).length;
+      const belumCount = grpRows.length - sudahCount;
+
       return `
-        <div class="dark-glass-panel w-full overflow-hidden">
-          <div class="bg-slate-100 border-b-2 border-slate-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-            <h3 class="text-xs font-extrabold text-emerald-800">${escapeHtml(mkTitle)}</h3>
-            <span class="ui-cap-bold text-[10px] text-slate-700 font-bold">Total: ${list.length} | Sudah: ${sudahCnt} | Belum: ${belumCnt}</span>
+        <div class="dark-glass-panel overflow-x-auto">
+          <div class="px-4 py-3 border-b border-slate-300 flex flex-wrap items-center justify-between gap-2 bg-slate-100">
+            <div>
+              <h3 class="text-sm font-extrabold text-emerald-800">${mkKey}${mkName ? ` - ${mkName}` : ''}</h3>
+              <p class="ui-cap-bold text-[11px] font-bold text-slate-600 mt-0.5">Peserta: ${grpRows.length} | Sudah: ${sudahCount} | Belum: ${belumCount} | Bobot: UTS 30% • UAS 30% • Quiz 1-2 & Tugas 1-2 40% + Aktif</p>
+            </div>
+            <span class="ui-cap-bold px-3 py-1 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[11px] font-bold">${mkKey}</span>
           </div>
-          <div class="w-full overflow-x-auto">
-            <table class="data-grid hasil-grid">
-              ${tableHeader}
-              <tbody>${renderRowsHtml(list)}</tbody>
-            </table>
-          </div>
-        </div>`;
+          <table class="data-grid hasil-grid">
+            ${tableHeaderHtml}
+            <tbody>${renderGroupRows(grpRows)}</tbody>
+          </table>
+        </div>
+      `;
     }).join('');
   }
 
-  function modalKoreksiEssay() {
-    const list = Array.isArray(adminData.jawabanEssay) ? adminData.jawabanEssay : [];
-    if (list.length === 0) {
-      return Swal.fire('Belum Ada Jawaban Essay', 'Belum ada jawaban essay mahasiswa yang tersimpan di server.', 'info');
-    }
-
-    const optionsHtml = list.map((item, idx) =>
-      `<option value="${idx}">${item.NPM} - ${escapeHtml(item.NAMA)} | ${escapeHtml(item.KODE_MK)} [${escapeHtml(item.JENIS_UJIAN || 'UTS')}] | Skor: ${item.SKOR_ADMIN ?? 'Belum Dinilai'}</option>`
-    ).join('');
-
+  function modalEditHasilComposite(data) {
     Swal.fire({
-      title: 'Koreksi / Beri Nilai Jawaban Essay',
-      width: '720px',
+      title: `Input / Edit Nilai (${escapeHtml(data.kodeMk)})`,
       html: `
-        <div class="space-y-3 text-left text-sm">
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Pilih Jawaban Essay Mahasiswa</label>
-            <select id="essay-select" onchange="renderEssayDetailBox()" class="w-full border p-2 rounded font-bold">${optionsHtml}</select>
+        <div class="text-left text-xs space-y-2.5">
+          <p class="font-bold text-slate-700">${escapeHtml(data.nama)} (${escapeHtml(data.npm)}) - Kelas ${escapeHtml(data.kelas)}</p>
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block font-bold mb-1">UTS (30%)</label>
+              <input id="eh-uts" type="number" min="0" max="100" step="0.1" class="swal2-input !m-0 !w-full" value="${data.UTS ?? ''}" placeholder="-">
+            </div>
+            <div>
+              <label class="block font-bold mb-1">UAS (30%)</label>
+              <input id="eh-uas" type="number" min="0" max="100" step="0.1" class="swal2-input !m-0 !w-full" value="${data.UAS ?? ''}" placeholder="-">
+            </div>
+            <div>
+              <label class="block font-bold mb-1">QUIZ 1</label>
+              <input id="eh-quiz1" type="number" min="0" max="100" step="0.1" class="swal2-input !m-0 !w-full" value="${data.QUIZ_1 ?? ''}" placeholder="-">
+            </div>
+            <div>
+              <label class="block font-bold mb-1">QUIZ 2</label>
+              <input id="eh-quiz2" type="number" min="0" max="100" step="0.1" class="swal2-input !m-0 !w-full" value="${data.QUIZ_2 ?? ''}" placeholder="-">
+            </div>
+            <div>
+              <label class="block font-bold mb-1">TUGAS 1</label>
+              <input id="eh-tugas1" type="number" min="0" max="100" step="0.1" class="swal2-input !m-0 !w-full" value="${data.TUGAS_1 ?? ''}" placeholder="-">
+            </div>
+            <div>
+              <label class="block font-bold mb-1">TUGAS 2</label>
+              <input id="eh-tugas2" type="number" min="0" max="100" step="0.1" class="swal2-input !m-0 !w-full" value="${data.TUGAS_2 ?? ''}" placeholder="-">
+            </div>
           </div>
-          <div class="p-3 rounded-xl bg-slate-100 border border-slate-300 space-y-1.5">
-            <div class="text-xs font-bold text-emerald-800">Pertanyaan:</div>
-            <div id="essay-q-text" class="text-xs text-slate-800 whitespace-pre-wrap"></div>
-            <div class="text-xs font-bold text-sky-800 pt-2">Jawaban Mahasiswa:</div>
-            <div id="essay-a-text" class="text-sm font-semibold text-slate-900 whitespace-pre-wrap bg-white p-2.5 rounded border"></div>
-          </div>
-          <div>
-            <label class="block text-xs font-bold text-amber-800 mb-1">Skor Nilai Essay (0 - 100)</label>
-            <input id="essay-score-input" type="number" min="0" max="100" class="w-full border p-2 rounded font-bold text-center text-base" value="0">
-          </div>
+          <p class="text-[11px] text-slate-500">Kosongkan kolom jika jenis evaluasi tersebut belum ada nilainya.</p>
         </div>
       `,
-      didOpen: () => {
-        window.renderEssayDetailBox = () => {
-          const i = Number(document.getElementById('essay-select').value || 0);
-          const item = list[i];
-          if (!item) return;
-          document.getElementById('essay-q-text').innerText = item.PERTANYAAN || '-';
-          document.getElementById('essay-a-text').innerText = item.JAWABAN_MHS || '(Kosong)';
-          document.getElementById('essay-score-input').value = item.SKOR_ADMIN !== '' && item.SKOR_ADMIN !== undefined ? item.SKOR_ADMIN : 0;
-        };
-        window.renderEssayDetailBox();
-      },
       showCancelButton: true,
-      confirmButtonText: 'Simpan Nilai Essay',
-      preConfirm: () => {
-        const i = Number(document.getElementById('essay-select').value || 0);
-        const item = list[i];
-        const skor = Number(document.getElementById('essay-score-input').value || 0);
-        return { rowIndex: item._rowIndex, skor: skor };
-      }
+      confirmButtonText: 'Simpan Nilai',
+      preConfirm: () => ({
+        UTS: document.getElementById('eh-uts').value,
+        UAS: document.getElementById('eh-uas').value,
+        QUIZ_1: document.getElementById('eh-quiz1').value,
+        QUIZ_2: document.getElementById('eh-quiz2').value,
+        TUGAS_1: document.getElementById('eh-tugas1').value,
+        TUGAS_2: document.getElementById('eh-tugas2').value
+      })
     }).then(r => {
-      if (r.isConfirmed && r.value) {
-        Swal.fire({ title: 'Menyimpan Nilai Essay...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
-        google.script.run
-          .withSuccessHandler(data => {
-            Swal.close();
-            applyAdminData(data);
-            Swal.fire('Berhasil', 'Nilai essay disimpan dan nilai akhir ujian otomatis diperbarui.', 'success');
-          })
-          .withFailureHandler(err => {
-            Swal.close();
-            Swal.fire('Gagal', err.message, 'error');
-          })
-          .saveEssayScore(r.value.rowIndex, r.value.skor);
-      }
+      if (!r.isConfirmed) return;
+      const scores = r.value;
+      const updates = [];
+      const pushUpd = (field, cat) => {
+        if (scores[field] !== '') {
+          updates.push({ jenisUjian: cat, nilai: Number(scores[field]), rowIndex: data.ROW_IDS?.[field] || 0 });
+        }
+      };
+      pushUpd('UTS', 'UTS');
+      pushUpd('UAS', 'UAS');
+      pushUpd('QUIZ_1', 'QUIZ');
+      pushUpd('QUIZ_2', 'QUIZ');
+      pushUpd('TUGAS_1', 'PENUGASAN');
+      pushUpd('TUGAS_2', 'PENUGASAN');
+
+      if (updates.length === 0) return;
+
+      Swal.fire({ title: 'Menyimpan Nilai...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+      google.script.run
+        .withSuccessHandler(applyAdminData)
+        .withFailureHandler(err => Swal.fire('Error', err.message, 'error'))
+        .upsertCompositeHasilScores({
+          kodeMk: data.kodeMk,
+          npm: data.npm,
+          nama: data.nama,
+          kelas: data.kelas,
+          updates: updates
+        });
     });
   }
 
-  function modalHapusEssay() {
-    const list = Array.isArray(adminData.jawabanEssay) ? adminData.jawabanEssay : [];
-    if (list.length === 0) {
-      return Swal.fire('Kosong', 'Belum ada isian jawaban essay mahasiswa yang perlu dihapus.', 'info');
+  function deleteHasilComposite(rowIds) {
+    if (!Array.isArray(rowIds) || rowIds.length === 0) return;
+    Swal.fire({
+      title: 'Hapus Semua Nilai Mahasiswa Ini?',
+      text: `${rowIds.length} entri nilai (UTS/UAS/Quiz/Penugasan) pada MK ini akan dihapus.`,
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonText: 'Ya, Hapus'
+    }).then(r => {
+      if (!r.isConfirmed) return;
+      let idx = 0;
+      const next = () => {
+        if (idx >= rowIds.length) {
+          refreshAdminData();
+          return;
+        }
+        const rid = rowIds[idx++];
+        google.script.run.withSuccessHandler(next).manageHasilUjian('delete_one', rid, '');
+      };
+      next();
+    });
+  }
+
+  function modalKoreksiEssay() {
+    const essays = adminData.jawabanEssay || [];
+    if (essays.length === 0) {
+      return Swal.fire('Belum Ada Jawaban Essay', 'Belum ada jawaban essay yang dikirim oleh mahasiswa.', 'info');
     }
 
-    const optionsHtml = list.map((item, idx) =>
-      `<option value="${idx}">${item.NPM} - ${escapeHtml(item.NAMA)} | ${escapeHtml(item.KODE_MK)} [${escapeHtml(item.JENIS_UJIAN || 'UTS')}] | ${escapeHtml(String(item.PERTANYAAN || '').slice(0, 40))}...</option>`
-    ).join('');
+    const htmlRows = essays.map((e, i) => `
+      <div class="p-3 rounded-xl border border-slate-300 bg-slate-50 space-y-1.5 text-left text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <strong class="text-emerald-800">${escapeHtml(e.NAMA)} (${escapeHtml(e.NPM)}) • ${escapeHtml(e.KODE_MK)} [${escapeHtml(e.JENIS_UJIAN)}]</strong>
+          <span class="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-bold">Soal: ${escapeHtml(e.ID_SOAL)} | Skor Maks: ${escapeHtml(e.SKOR_MAKS || 10)}</span>
+        </div>
+        <p class="text-slate-700"><strong>Pertanyaan:</strong> ${escapeHtml(e.PERTANYAAN || '-')}</p>
+        <p class="text-slate-900 bg-white border border-slate-200 rounded p-2 whitespace-pre-wrap"><strong>Jawaban:</strong> ${escapeHtml(e.JAWABAN_MAHASISWA || '-')}</p>
+        <div class="flex items-center gap-2 pt-1">
+          <label class="font-bold">Nilai Admin:</label>
+          <input type="number" step="0.5" min="0" max="${escapeHtml(e.SKOR_MAKS || 100)}" id="essay-score-${i}" value="${escapeHtml(e.SKOR_ADMIN ?? '')}" class="w-24 border border-slate-400 rounded px-2 py-1 font-bold text-center">
+          <button type="button" onclick="saveSingleEssayGrade(${e._rowIndex}, ${i})" class="px-3 py-1 rounded bg-emerald-600 text-white font-bold">Simpan Nilai</button>
+          <button type="button" onclick="deleteSingleEssayRow(${e._rowIndex})" class="px-3 py-1 rounded bg-rose-600 text-white font-bold">Hapus Isian</button>
+        </div>
+      </div>
+    `).join('');
 
     Swal.fire({
-      title: 'Hapus Isian Essay Mahasiswa',
-      width: '650px',
-      html: `
-        <div class="space-y-3 text-left text-sm">
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Pilih Jawaban Essay yang Akan Dihapus</label>
-            <select id="del-essay-select" class="w-full border p-2 rounded font-bold">${optionsHtml}</select>
-          </div>
-          <p class="text-xs text-rose-700 font-semibold">Anda dapat menghapus 1 isian essay yang dipilih atau mengosongkan seluruh jawaban essay.</p>
-        </div>
-      `,
-      showCancelButton: true,
-      showDenyButton: true,
-      confirmButtonText: 'Hapus Essay Terpilih',
-      denyButtonText: 'Hapus Semua Essay',
-      cancelButtonText: 'Batal'
-    }).then(r => {
-      if (!r.isConfirmed && !r.isDenied) return;
-      const mode = r.isDenied ? 'all' : 'one';
-      const idx = Number(document.getElementById('del-essay-select')?.value || 0);
-      const rowIndex = mode === 'one' && list[idx] ? list[idx]._rowIndex : 0;
+      title: 'Koreksi / Penilaian Jawaban Essay',
+      width: '760px',
+      html: `<div class="max-h-[65vh] overflow-y-auto space-y-3 pr-1">${htmlRows}</div>`,
+      showConfirmButton: true,
+      confirmButtonText: 'Tutup'
+    });
+  }
 
-      Swal.fire({ title: 'Menghapus Jawaban Essay...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+  window.saveSingleEssayGrade = function(rowIndex, inputIdx) {
+    const val = document.getElementById(`essay-score-${inputIdx}`)?.value;
+    if (val === '' || val === undefined) return;
+    Swal.fire({ title: 'Menyimpan Nilai Essay...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+    google.script.run
+      .withSuccessHandler(data => {
+        applyAdminData(data);
+        Swal.fire('Tersimpan', 'Nilai essay berhasil disimpan & nilai akhir diperbarui.', 'success');
+      })
+      .withFailureHandler(err => Swal.fire('Error', err.message, 'error'))
+      .gradeEssayAnswer(rowIndex, Number(val));
+  };
+
+  window.deleteSingleEssayRow = function(rowIndex) {
+    Swal.fire({
+      title: 'Hapus Isian Essay Ini?',
+      text: 'Jawaban essay mahasiswa ini akan dihapus secara permanen.',
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonText: 'Ya, Hapus'
+    }).then(r => {
+      if (!r.isConfirmed) return;
+      Swal.fire({ title: 'Menghapus Isian Essay...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
       google.script.run
         .withSuccessHandler(data => {
-          Swal.close();
           applyAdminData(data);
-          Swal.fire('Berhasil', mode === 'all' ? 'Seluruh isian jawaban essay berhasil dihapus.' : 'Isian essay terpilih berhasil dihapus.', 'success');
+          Swal.fire('Terhapus', 'Isian essay berhasil dihapus.', 'success');
         })
-        .withFailureHandler(err => {
-          Swal.close();
-          Swal.fire('Gagal', err.message, 'error');
+        .withFailureHandler(err => Swal.fire('Error', err.message, 'error'))
+        .deleteEssayAnswer('one', rowIndex);
+    });
+  };
+
+  function modalHapusEssay() {
+    const essays = adminData.jawabanEssay || [];
+    if (essays.length === 0) {
+      return Swal.fire('Kosong', 'Tidak ada isian jawaban essay untuk dihapus.', 'info');
+    }
+    const filterMk = document.getElementById('filter-hasil-mk').value || 'ALL';
+    Swal.fire({
+      title: 'Hapus Isian Essay Mahasiswa',
+      html: `
+        <div class="text-left text-xs space-y-2">
+          <p>Pilih cakupan penghapusan jawaban essay:</p>
+          <select id="del-essay-mode" class="w-full border p-2 rounded font-bold">
+            <option value="all">Hapus Semua Isian Essay (${essays.length} data)</option>
+            ${filterMk !== 'ALL' ? `<option value="by_mk">Hapus Isian Essay Khusus MK ${escapeHtml(filterMk)}</option>` : ''}
+          </select>
+        </div>
+      `,
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonText: 'Hapus Isian Essay'
+    }).then(r => {
+      if (!r.isConfirmed) return;
+      const mode = document.getElementById('del-essay-mode').value;
+      Swal.fire({ title: 'Menghapus...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+      google.script.run
+        .withSuccessHandler(data => {
+          applyAdminData(data);
+          Swal.fire('Terhapus', 'Isian essay berhasil dihapus.', 'success');
         })
-        .deleteJawabanEssay(mode, rowIndex);
+        .withFailureHandler(err => Swal.fire('Error', err.message, 'error'))
+        .deleteEssayAnswer(mode, 0, filterMk);
     });
   }
 
   function modalNilaiKelompok() {
-    const groups = Array.isArray(adminData.kelompokTugas) ? adminData.kelompokTugas : [];
     const validMk = adminData.mataKuliah.filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL');
-    const mkOptions = validMk.map(m => `<option value="${m.KODE_MK}">${m.KODE_MK} - ${m.NAMA_MK}</option>`).join('');
-    const groupOptions = groups.map((g, idx) =>
-      `<option value="${idx}">${escapeHtml(g.KODE_MK)} | ${escapeHtml(g.KELAS)} | ${escapeHtml(g.NAMA_KELOMPOK)} (${escapeHtml(g.ANGGOTA_NAMA || g.ANGGOTA_NPM)})</option>`
+    if (validMk.length === 0) return Swal.fire('Belum Ada MK', 'Tambahkan mata kuliah terlebih dahulu.', 'warning');
+
+    const savedGroups = adminData.kelompokTugas || [];
+    const groupOpts = savedGroups.map((g, i) =>
+      `<option value="${i}">${escapeHtml(g.KODE_MK)} | ${escapeHtml(g.KELAS)} | ${escapeHtml(g.NAMA_KELOMPOK)} (${escapeHtml(g.ANGGOTA_NAMA)})</option>`
     ).join('');
 
+    const mkOpts = validMk.map(m => `<option value="${m.KODE_MK}">${m.KODE_MK} - ${m.NAMA_MK}</option>`).join('');
+    const kelasSet = [...new Set(adminData.mahasiswa.map(m => String(m.KELAS ?? '').trim().toUpperCase()).filter(k => k && k !== '-'))];
+    const kelasOpts = kelasSet.map(k => `<option value="${k}">${k}</option>`).join('');
+
     Swal.fire({
-      title: 'Penilaian Kelompok (PENUGASAN)',
-      width: '650px',
+      title: 'Input Nilai Kelompok (PENUGASAN)',
+      width: '620px',
       html: `
-        <div class="space-y-3 text-left text-sm">
-          ${groups.length > 0 ? `
+        <div class="text-left text-xs space-y-2.5">
+          ${savedGroups.length > 0 ? `
             <div>
-              <label class="block text-xs font-bold text-cyan-800 mb-1">Pilih Kelompok Tersimpan</label>
-              <select id="grp-pick" onchange="fillGroupFields()" class="w-full border p-2 rounded font-bold">
-                <option value="">-- Input Manual atau Pilih Kelompok --</option>
-                ${groupOptions}
+              <label class="block font-bold text-emerald-800 mb-1">Pilih Kelompok yang Sudah Diisi Mahasiswa</label>
+              <select id="nk-saved-grp" onchange="onAdminPickSavedGroup()" class="w-full border p-2 rounded font-bold">
+                <option value="">-- Pilih Kelompok Tersimpan (Opsional) --</option>
+                ${groupOpts}
               </select>
-            </div>` : `<div class="p-2.5 rounded bg-slate-100 text-xs text-slate-600">Belum ada kelompok yang disimpan mahasiswa. Anda dapat mengisi manual di bawah.</div>`}
+            </div>
+          ` : ''}
           <div class="grid grid-cols-2 gap-2">
             <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Mata Kuliah</label>
-              <select id="grp-mk" class="w-full border p-2 rounded font-bold">${mkOptions}</select>
+              <label class="block font-bold mb-1">Mata Kuliah</label>
+              <select id="nk-mk" class="w-full border p-2 rounded">${mkOpts}</select>
             </div>
             <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Kelas</label>
-              <input id="grp-kelas" class="w-full border p-2 rounded uppercase" placeholder="Misal: A1">
+              <label class="block font-bold mb-1">Kelas</label>
+              <select id="nk-kelas" class="w-full border p-2 rounded">${kelasOpts}</select>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block font-bold mb-1">Nama Kelompok</label>
+              <input id="nk-nama" class="w-full border p-2 rounded uppercase" placeholder="Misal: KELOMPOK 1">
+            </div>
+            <div>
+              <label class="block font-bold mb-1">Nilai Penugasan (0-100)</label>
+              <input id="nk-nilai" type="number" min="0" max="100" step="0.5" class="w-full border p-2 rounded font-bold" value="85">
             </div>
           </div>
           <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Nama Kelompok</label>
-            <input id="grp-nama" class="w-full border p-2 rounded uppercase" placeholder="Misal: KELOMPOK 1">
-          </div>
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Daftar NPM Anggota (pisahkan koma)</label>
-            <input id="grp-npms" class="w-full border p-2 rounded font-mono text-xs" placeholder="23100001, 23100002">
-          </div>
-          <div>
-            <label class="block text-xs font-bold text-emerald-800 mb-1">Nilai Tugas Kelompok (0 - 100)</label>
-            <input id="grp-nilai" type="number" min="0" max="100" value="85" class="w-full border p-2 rounded font-bold text-center text-base">
+            <label class="block font-bold mb-1">Anggota Kelompok (NPM dipisahkan koma)</label>
+            <textarea id="nk-members" rows="2" class="w-full border p-2 rounded font-mono" placeholder="Contoh: 23100001, 23100002, 23100003"></textarea>
           </div>
         </div>
       `,
       didOpen: () => {
-        window.fillGroupFields = () => {
-          const val = document.getElementById('grp-pick').value;
-          if (val === '') return;
-          const g = groups[Number(val)];
+        window.onAdminPickSavedGroup = () => {
+          const idx = document.getElementById('nk-saved-grp').value;
+          if (idx === '') return;
+          const g = savedGroups[Number(idx)];
           if (!g) return;
-          document.getElementById('grp-mk').value = g.KODE_MK;
-          document.getElementById('grp-kelas').value = g.KELAS;
-          document.getElementById('grp-nama').value = g.NAMA_KELOMPOK;
-          document.getElementById('grp-npms').value = g.ANGGOTA_NPM;
+          document.getElementById('nk-mk').value = g.KODE_MK;
+          document.getElementById('nk-kelas').value = g.KELAS;
+          document.getElementById('nk-nama').value = g.NAMA_KELOMPOK;
+          document.getElementById('nk-members').value = g.ANGGOTA_NPM;
         };
       },
       showCancelButton: true,
-      confirmButtonText: 'Simpan Nilai ke Semua Anggota',
-      preConfirm: () => {
-        const mk = document.getElementById('grp-mk').value;
-        const kelas = document.getElementById('grp-kelas').value;
-        const namaKel = document.getElementById('grp-nama').value;
-        const npms = document.getElementById('grp-npms').value.split(',').map(x => x.trim()).filter(Boolean);
-        const nilai = Number(document.getElementById('grp-nilai').value || 0);
-        if (!mk || !namaKel || npms.length === 0) {
-          Swal.showValidationMessage('Mata kuliah, nama kelompok, dan minimal 1 NPM anggota wajib diisi.');
-          return false;
-        }
-        return { mk, kelas, namaKel, npms, nilai };
-      }
+      confirmButtonText: 'Terapkan Nilai ke Semua Anggota',
+      preConfirm: () => ({
+        kodeMk: document.getElementById('nk-mk').value,
+        kelas: document.getElementById('nk-kelas').value,
+        namaKelompok: document.getElementById('nk-nama').value,
+        nilai: Number(document.getElementById('nk-nilai').value),
+        members: document.getElementById('nk-members').value.split(',').map(x => x.trim()).filter(Boolean)
+      })
     }).then(r => {
-      if (r.isConfirmed && r.value) {
-        Swal.fire({ title: 'Menyimpan Nilai Kelompok...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
-        google.script.run
-          .withSuccessHandler(data => {
-            Swal.close();
-            applyAdminData(data);
-            Swal.fire('Berhasil', `Nilai kelompok ${r.value.namaKel} berhasil diterapkan ke ${r.value.npms.length} mahasiswa.`, 'success');
-          })
-          .withFailureHandler(err => {
-            Swal.close();
-            Swal.fire('Gagal', err.message, 'error');
-          })
-          .saveGroupScore(r.value.mk, r.value.kelas, r.value.namaKel, r.value.nilai, r.value.npms);
+      if (!r.isConfirmed) return;
+      if (r.value.members.length === 0) {
+        return Swal.fire('Anggota Kosong', 'Masukkan minimal 1 NPM anggota kelompok.', 'warning');
       }
+      Swal.fire({ title: 'Menyimpan Nilai Kelompok...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+      google.script.run
+        .withSuccessHandler(data => {
+          applyAdminData(data);
+          Swal.fire('Tersimpan', `Nilai ${r.value.nilai} berhasil diberikan ke ${r.value.members.length} anggota kelompok.`, 'success');
+        })
+        .withFailureHandler(err => Swal.fire('Error', err.message, 'error'))
+        .saveGroupAssignmentScore(r.value);
     });
   }
 
   function modalHapusKelompokTugas() {
-    const groups = Array.isArray(adminData.kelompokTugas) ? adminData.kelompokTugas : [];
+    const groups = adminData.kelompokTugas || [];
     if (groups.length === 0) {
-      return Swal.fire('Kosong', 'Belum ada kelompok tugas yang tersimpan.', 'info');
+      return Swal.fire('Kosong', 'Belum ada kelompok penugasan yang tersimpan.', 'info');
     }
-
-    const optionsHtml = groups.map((g, idx) =>
-      `<option value="${idx}">${escapeHtml(g.KODE_MK)} | ${escapeHtml(g.KELAS)} | ${escapeHtml(g.NAMA_KELOMPOK)} (${escapeHtml(g.ANGGOTA_NAMA || g.ANGGOTA_NPM)})</option>`
+    const opts = groups.map(g =>
+      `<option value="${g._rowIndex}">${escapeHtml(g.KODE_MK)} | ${escapeHtml(g.KELAS)} | ${escapeHtml(g.NAMA_KELOMPOK)} (${escapeHtml(g.ANGGOTA_NAMA)})</option>`
     ).join('');
 
     Swal.fire({
       title: 'Hapus Kelompok Tugas',
-      width: '650px',
       html: `
-        <div class="space-y-3 text-left text-sm">
-          <div>
-            <label class="block text-xs font-bold text-slate-700 mb-1">Pilih Kelompok yang Akan Dihapus</label>
-            <select id="del-grp-select" class="w-full border p-2 rounded font-bold">${optionsHtml}</select>
-          </div>
-          <p class="text-xs text-rose-700 font-semibold">Anda dapat menghapus 1 kelompok terpilih atau seluruh daftar kelompok tugas.</p>
+        <div class="text-left text-xs space-y-2">
+          <label class="block font-bold">Pilih Kelompok yang Akan Dihapus</label>
+          <select id="del-grp-select" class="w-full border p-2 rounded">${opts}</select>
         </div>
       `,
+      icon: 'warning',
       showCancelButton: true,
       showDenyButton: true,
       confirmButtonText: 'Hapus Kelompok Terpilih',
-      denyButtonText: 'Hapus Semua Kelompok',
-      cancelButtonText: 'Batal'
+      denyButtonText: 'Hapus Semua Kelompok'
     }).then(r => {
-      if (!r.isConfirmed && !r.isDenied) return;
-      const mode = r.isDenied ? 'all' : 'one';
-      const idx = Number(document.getElementById('del-grp-select')?.value || 0);
-      const rowIndex = mode === 'one' && groups[idx] ? groups[idx]._rowIndex : 0;
-
-      Swal.fire({ title: 'Menghapus Kelompok Tugas...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
-      google.script.run
-        .withSuccessHandler(data => {
-          Swal.close();
-          applyAdminData(data);
-          Swal.fire('Berhasil', mode === 'all' ? 'Seluruh kelompok tugas berhasil dihapus.' : 'Kelompok tugas terpilih berhasil dihapus.', 'success');
-        })
-        .withFailureHandler(err => {
-          Swal.close();
-          Swal.fire('Gagal', err.message, 'error');
-        })
-        .deleteKelompokTugas(mode, rowIndex);
-    });
-  }
-
-  function deleteSingleHasil(rowIndex) {
-    Swal.fire({ title: 'Hapus Nilai Mahasiswa Ini?', icon: 'warning', showCancelButton: true }).then(r => {
-      if (r.isConfirmed) google.script.run.withSuccessHandler(applyAdminData).deleteHasil('one', rowIndex, '');
+      if (r.isConfirmed) {
+        const rowIdx = Number(document.getElementById('del-grp-select').value);
+        google.script.run.withSuccessHandler(applyAdminData).deleteAssignmentGroup('one', rowIdx);
+      } else if (r.isDenied) {
+        google.script.run.withSuccessHandler(applyAdminData).deleteAssignmentGroup('all', 0);
+      }
     });
   }
 
   function bulkDeleteHasil() {
     const mk = document.getElementById('filter-hasil-mk').value;
-    if (mk === 'ALL') return Swal.fire('Pilih Mata Kuliah', 'Pilih filter mata kuliah spesifik terlebih dahulu.', 'info');
+    if (mk === 'ALL') return Swal.fire('Pilih MK', 'Pilih filter mata kuliah spesifik terlebih dahulu.', 'info');
     Swal.fire({ title: `Hapus Semua Hasil Ujian ${mk}?`, icon: 'warning', showCancelButton: true }).then(r => {
-      if (r.isConfirmed) google.script.run.withSuccessHandler(applyAdminData).deleteHasil('by_mk', 0, mk);
+      if (r.isConfirmed) google.script.run.withSuccessHandler(applyAdminData).manageHasilUjian('delete_by_mk', 0, mk);
     });
   }
 
   function exportHasilExcel() {
-    const filterMk = document.getElementById('filter-hasil-mk').value || 'ALL';
-    const filterKelas = document.getElementById('filter-hasil-kelas').value || 'ALL';
-    const filterJenis = document.getElementById('filter-hasil-jenis')?.value || 'ALL';
-    const filterStatus = document.getElementById('filter-hasil-status')?.value || 'ALL';
-    const rows = getCombinedHasilRows(filterMk, filterKelas, filterJenis, filterStatus).map(h => ({
-      WAKTU_TERAKHIR: h.TIMESTAMP,
+    const rows = getMergedHasilRows().map(h => ({
+      KODE_MK: h.KODE_MK,
       NPM: h.NPM,
       NAMA: h.NAMA,
       KELAS: h.KELAS,
-      KODE_MK: h.KODE_MK,
-      UTS_30: h.UTS !== null && h.UTS !== undefined ? h.UTS : '-',
-      UAS_30: h.UAS !== null && h.UAS !== undefined ? h.UAS : '-',
-      QUIZ: h.QUIZ !== null && h.QUIZ !== undefined ? h.QUIZ : '-',
-      PENUGASAN: h.PENUGASAN !== null && h.PENUGASAN !== undefined ? h.PENUGASAN : '-',
-      PARTISIPASI_KUMULATIF: h.PARTISIPASI > 0 ? h.PARTISIPASI : '-',
-      NILAI_AKHIR: h.NILAI_AKHIR !== null ? h.NILAI_AKHIR : '-',
+      UTS: h.UTS ?? '',
+      UAS: h.UAS ?? '',
+      QUIZ_1: h.QUIZ_1 ?? '',
+      QUIZ_2: h.QUIZ_2 ?? '',
+      TUGAS_1: h.TUGAS_1 ?? '',
+      TUGAS_2: h.TUGAS_2 ?? '',
+      PARTISIPASI_AKTIF: Number((h.PARTISIPASI_AKTIF || 0).toFixed(2)),
+      NILAI_AKHIR: h.NILAI_AKHIR ?? '',
       STATUS: h.STATUS_LULUS
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Hasil_Ujian');
-    XLSX.writeFile(wb, `Hasil_Ujian_CBT_${filterMk}_${filterKelas}.xlsx`);
+    XLSX.writeFile(wb, 'Hasil_Ujian_CBT_Malahayati.xlsx');
   }
 
   // --- TABLE: PELANGGARAN ---
@@ -5325,11 +5362,11 @@
     }
     tbody.innerHTML = adminData.pelanggaran.map(p => `
       <tr>
-        <td class="p-2.5 col-compact text-xs">${p.TIMESTAMP ?? '-'}</td>
+        <td class="p-2.5 col-compact font-mono text-xs">${p.TIMESTAMP ?? '-'}</td>
         <td class="p-2.5 col-compact font-mono">${p.NPM ?? '-'}</td>
-        <td class="p-2.5 col-nama-wide cell-left">${p.NAMA ?? '-'}</td>
+        <td class="p-2.5 col-nama-wide cell-left font-bold">${p.NAMA ?? '-'}</td>
         <td class="p-2.5 col-kelas">${p.KELAS ?? '-'}</td>
-        <td class="p-2.5 col-compact font-bold">${p.KODE_MK ?? '-'}</td>
+        <td class="p-2.5 col-compact text-emerald-700 font-bold">${p.KODE_MK ?? '-'}</td>
         <td class="p-2.5 cell-left text-rose-700 font-bold">${p.JENIS_PELANGGARAN ?? '-'}</td>
         <td class="p-2.5 col-compact font-bold">${p.PELANGGARAN_KE ?? '-'}</td>
       </tr>
@@ -5337,40 +5374,35 @@
   }
 
   function adminClearPelanggaran() {
-    Swal.fire({ title: 'Hapus Semua Log Pelanggaran?', icon: 'warning', showCancelButton: true }).then(r => {
-      if (r.isConfirmed) {
-        saveStudentMkBlockStore({});
-        google.script.run.withSuccessHandler(applyAdminData).clearPelanggaran();
-      }
+    Swal.fire({ title: 'Bersihkan Log Pelanggaran?', icon: 'warning', showCancelButton: true }).then(r => {
+      if (r.isConfirmed) google.script.run.withSuccessHandler(applyAdminData).clearPelanggaran();
     });
   }
 
   // --- PENGATURAN SISTEM & BATAS PELANGGARAN / BLOKIR PER MK ---
   function renderPengaturanForm() {
-    const getVal = key => {
-      const found = adminData.pengaturan.find(p => String(p.KEY).toUpperCase() === key);
-      return found ? found.VALUE : '';
-    };
-    document.getElementById('set-admin-user').value = getVal('ADMIN_USER');
-    document.getElementById('set-admin-pass').value = getVal('ADMIN_PASS');
-    document.getElementById('set-token').value = getVal('EXAM_TOKEN');
-    document.getElementById('set-kkm').value = getVal('KKM') || 70;
+    const map = {};
+    adminData.pengaturan.forEach(p => map[p.KEY] = p.VALUE);
+    document.getElementById('set-admin-user').value = map.ADMIN_USER || 'admin';
+    document.getElementById('set-admin-pass').value = map.ADMIN_PASS || 'admin123';
+    document.getElementById('set-token').value = map.TOKEN_UJIAN || 'UNMAL2026';
+    document.getElementById('set-kkm').value = map.KKM || 70;
     const defViolEl = document.getElementById('set-default-max-pelanggaran');
     if (defViolEl) defViolEl.value = getDefaultMaxViolationPerBlock();
-    const defEl = document.getElementById('set-default-max-blokir');
-    if (defEl) defEl.value = getDefaultMaxBlock();
+    const defBlkEl = document.getElementById('set-default-max-blokir');
+    if (defBlkEl) defBlkEl.value = getDefaultMaxBlock();
     renderMkBlockLimitTable();
   }
 
   function renderMkBlockLimitTable() {
     const tbody = document.getElementById('tbody-mk-blokir');
     if (!tbody) return;
-    const rows = (adminData.mataKuliah || []).filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL');
-    if (rows.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="p-4 text-slate-500">Belum ada mata kuliah terdaftar.</td></tr>`;
+    const validMk = (adminData.mataKuliah || []).filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL');
+    if (validMk.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" class="p-4 text-slate-500">Belum ada data mata kuliah.</td></tr>`;
       return;
     }
-    tbody.innerHTML = rows.map(m => {
+    tbody.innerHTML = validMk.map(m => {
       const kode = String(m.KODE_MK || '').trim().toUpperCase();
       const maxViol = getMaxViolationPerBlockForMk(kode);
       const maxLim = getMaxBlockForMk(kode);
@@ -5379,18 +5411,13 @@
           <td class="p-2.5 col-compact font-mono font-bold text-emerald-700">${escapeHtml(kode)}</td>
           <td class="p-2.5 col-nama-wide cell-left font-bold">${escapeHtml(m.NAMA_MK || '-')}</td>
           <td class="p-2.5 col-compact">
-            <input type="number" min="1" max="50" value="${maxViol}" data-mk-viol="${escapeHtml(kode)}"
-              class="mk-viol-limit-input w-20 border rounded-lg px-2 py-1 text-center font-bold text-amber-900">
+            <input type="number" min="1" max="50" value="${maxViol}" data-mk-viol-limit="${escapeHtml(kode)}" class="w-20 border rounded-lg px-2 py-1 text-center font-bold text-amber-900">
           </td>
           <td class="p-2.5 col-compact">
-            <input type="number" min="1" max="50" value="${maxLim}" data-mk-code="${escapeHtml(kode)}"
-              class="mk-block-limit-input w-20 border rounded-lg px-2 py-1 text-center font-bold text-rose-800">
+            <input type="number" min="1" max="50" value="${maxLim}" data-mk-limit="${escapeHtml(kode)}" class="w-20 border rounded-lg px-2 py-1 text-center font-bold text-rose-800">
           </td>
           <td class="p-2.5 col-compact">
-            <button type="button" onclick="resetBlockForSingleMk('${escapeHtml(kode)}')"
-              class="px-2.5 py-1 rounded-lg bg-violet-100 border-violet-300 text-violet-900 text-xs font-bold">
-              Reset Blokir MK Ini
-            </button>
+            <button type="button" onclick="resetAllStudentsBlockForMk('${escapeHtml(kode)}')" class="px-2.5 py-1 rounded-lg bg-violet-100 border-violet-300 text-violet-900 text-xs font-bold">Reset Blokir MK</button>
           </td>
         </tr>
       `;
@@ -5400,34 +5427,38 @@
   function saveAllMkBlockLimits() {
     const defViolEl = document.getElementById('set-default-max-pelanggaran');
     if (defViolEl) setDefaultMaxViolationPerBlock(defViolEl.value);
+
     const defEl = document.getElementById('set-default-max-blokir');
     if (defEl) setDefaultMaxBlock(defEl.value);
 
+    const vInputs = document.querySelectorAll('input[data-mk-viol-limit]');
     const vMapObj = getMkViolationLimitsMap();
-    document.querySelectorAll('.mk-viol-limit-input').forEach(inp => {
-      const code = String(inp.getAttribute('data-mk-viol') || '').trim().toUpperCase();
+    vInputs.forEach(inp => {
+      const kode = String(inp.getAttribute('data-mk-viol-limit') || '').trim().toUpperCase();
       const val = Math.max(1, Number(inp.value) || getDefaultMaxViolationPerBlock());
-      if (code) vMapObj[code] = val;
+      if (kode) vMapObj[kode] = val;
     });
     saveMkViolationLimitsMap(vMapObj);
 
+    const inputs = document.querySelectorAll('input[data-mk-limit]');
     const mapObj = getMkBlockLimitsMap();
-    document.querySelectorAll('.mk-block-limit-input').forEach(inp => {
-      const code = String(inp.getAttribute('data-mk-code') || '').trim().toUpperCase();
+    inputs.forEach(inp => {
+      const kode = String(inp.getAttribute('data-mk-limit') || '').trim().toUpperCase();
       const val = Math.max(1, Number(inp.value) || getDefaultMaxBlock());
-      if (code) mapObj[code] = val;
+      if (kode) mapObj[kode] = val;
     });
     saveMkBlockLimitsMap(mapObj);
+
     renderMatkulTable();
     renderMkBlockLimitTable();
-    Swal.fire('Tersimpan', 'Batas pelanggaran dan batas maksimal blokir per mata kuliah berhasil disimpan.', 'success');
+    Swal.fire('Tersimpan', 'Batas pelanggaran per 1x blokir dan batas maksimal blokir per mata kuliah berhasil disimpan.', 'success');
   }
 
-  function resetBlockForSingleMk(kodeMk) {
-    const mkKey = String(kodeMk || '').trim().toUpperCase();
+  function resetAllStudentsBlockForMk(kodeMk) {
+    const targetMk = String(kodeMk || '').trim().toUpperCase();
     Swal.fire({
-      title: `Reset Blokir MK ${mkKey}?`,
-      text: 'Seluruh status blokir dan hitungan pelanggaran mahasiswa hanya pada mata kuliah ini akan direset.',
+      title: `Reset Blokir Semua Mahasiswa (${targetMk})?`,
+      text: `Status pelanggaran & blokir mahasiswa pada mata kuliah ${targetMk} akan direset menjadi 0.`,
       icon: 'warning',
       showCancelButton: true,
       confirmButtonText: 'Ya, Reset'
@@ -5435,12 +5466,12 @@
       if (!r.isConfirmed) return;
       const store = getStudentMkBlockStore();
       Object.keys(store).forEach(k => {
-        const [, sMk] = k.split('__');
-        if (sMk === mkKey) delete store[k];
+        const parts = k.split('__');
+        if (parts[1] === targetMk) delete store[k];
       });
       saveStudentMkBlockStore(store);
       renderMahasiswaTable();
-      Swal.fire('Berhasil', `Status blokir pada MK ${mkKey} telah direset.`, 'success');
+      Swal.fire('Berhasil', `Blokir mahasiswa pada mata kuliah ${targetMk} telah direset.`, 'success');
     });
   }
 
@@ -5450,567 +5481,452 @@
     const p = document.getElementById('set-admin-pass').value;
     const t = document.getElementById('set-token').value;
     const k = document.getElementById('set-kkm').value;
-    google.script.run
-      .withSuccessHandler(res => {
-        applyAdminData(res);
-        Swal.fire('Tersimpan', 'Pengaturan sistem berhasil diperbarui.', 'success');
-      })
-      .updatePengaturan(u, p, t, k);
+    google.script.run.withSuccessHandler(data => {
+      applyAdminData(data);
+      Swal.fire('Tersimpan', 'Pengaturan sistem berhasil diperbarui.', 'success');
+    }).updatePengaturan(u, p, t, k);
   }
-  // ==================== ABSENSI 16 PERTEMUAN & MATERI 16 PERTEMUAN ====================
-  const ABSENSI_16_KEY = 'CBT_UNMAL_ABSENSI_16_V1';
-  const MATERI_16_KEY = 'CBT_UNMAL_MATERI_16_V1';
+  // ==================== FITUR ABSENSI 16 PERTEMUAN & MATERI 16 PERTEMUAN (PDF/PPT/DOC) ====================
+  const CBT_ABS16_KEY = 'CBT_UNMAL_ABSENSI_16_V1';
+  const CBT_MAT16_KEY = 'CBT_UNMAL_MATERI_16_V1';
+  const CBT_JADWAL_KULIAH_KEY = 'CBT_UNMAL_JADWAL_KULIAH_V1';
 
   function getAbsensi16Store() {
-    try { return JSON.parse(localStorage.getItem(ABSENSI_16_KEY) || '{}') || {}; } catch (e) { return {}; }
+    try { return JSON.parse(localStorage.getItem(CBT_ABS16_KEY) || '{}') || {}; }
+    catch (e) { return {}; }
   }
   function saveAbsensi16Store(obj) {
-    try { localStorage.setItem(ABSENSI_16_KEY, JSON.stringify(obj || {})); } catch (e) {}
+    localStorage.setItem(CBT_ABS16_KEY, JSON.stringify(obj || {}));
   }
-  function getMateri16List() {
-    try { return JSON.parse(localStorage.getItem(MATERI_16_KEY) || '[]') || []; } catch (e) { return []; }
+  function getMateri16Store() {
+    try { return JSON.parse(localStorage.getItem(CBT_MAT16_KEY) || '[]') || []; }
+    catch (e) { return []; }
   }
-  function saveMateri16List(arr) {
-    try { localStorage.setItem(MATERI_16_KEY, JSON.stringify(arr || [])); } catch (e) {}
+  function saveMateri16Store(arr) {
+    localStorage.setItem(CBT_MAT16_KEY, JSON.stringify(arr || []));
+  }
+
+  function getJadwalKuliahStore() {
+    try { return JSON.parse(localStorage.getItem(CBT_JADWAL_KULIAH_KEY) || '[]') || []; }
+    catch (e) { return []; }
+  }
+  function saveJadwalKuliahStore(arr) {
+    localStorage.setItem(CBT_JADWAL_KULIAH_KEY, JSON.stringify(arr || []));
+  }
+
+  function formatTanggalIndoToday() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  function timeToMinutes(hhmm) {
+    const parts = String(hhmm || '00:00').split(':');
+    return (Number(parts[0]) || 0) * 60 + (Number(parts[1]) || 0);
+  }
+
+  function cariJadwalKuliahAktif(kodeMk, kelasMhs) {
+    const list = getJadwalKuliahStore();
+    const today = formatTanggalIndoToday();
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const mkTarget = String(kodeMk || '').trim().toUpperCase();
+    const klsTarget = String(kelasMhs || '').trim().toUpperCase();
+
+    return list.find(j => {
+      const mkOk = String(j.kodeMk || '').trim().toUpperCase() === mkTarget;
+      const klsOk = String(j.kelas || '').trim().toUpperCase() === 'SEMUA' || String(j.kelas || '').trim().toUpperCase() === klsTarget;
+      const tglOk = String(j.tanggal || '').trim() === today;
+      const mulaiMin = timeToMinutes(j.jamMulai);
+      const selesaiMin = timeToMinutes(j.jamSelesai);
+      const jamOk = nowMin >= mulaiMin && nowMin <= selesaiMin;
+      return mkOk && klsOk && tglOk && jamOk;
+    }) || null;
+  }
+
+  function renderTabelJadwalKuliahAdmin() {
+    const tbody = document.getElementById('tbody-jadwal-kuliah-dashboard');
+    if (!tbody) return;
+    const list = getJadwalKuliahStore();
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="p-3 text-center text-slate-500">Belum ada jadwal kuliah diatur. Klik "+ Atur Jadwal Kuliah".</td></tr>`;
+      return;
+    }
+    const today = formatTanggalIndoToday();
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+
+    tbody.innerHTML = list.map((j, idx) => {
+      const isLive = j.tanggal === today && nowMin >= timeToMinutes(j.jamMulai) && nowMin <= timeToMinutes(j.jamSelesai);
+      const badge = isLive
+        ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-400 text-emerald-800 text-[10px] font-extrabold">AKTIF</span>`
+        : `<span class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-300 text-slate-600 text-[10px] font-bold">TERJADWAL</span>`;
+      return `
+        <tr>
+          <td class="p-2 col-kelas font-bold">${escapeHtml(j.kelas)}</td>
+          <td class="p-2 col-compact font-bold text-emerald-700">${escapeHtml(j.kodeMk)}</td>
+          <td class="p-2 col-compact font-bold">P${j.pertemuan}</td>
+          <td class="p-2 col-compact">${escapeHtml(j.tanggal)}</td>
+          <td class="p-2 col-compact font-mono font-bold">${escapeHtml(j.jamMulai)} - ${escapeHtml(j.jamSelesai)}</td>
+          <td class="p-2 col-compact">${badge}</td>
+          <td class="p-2 col-compact whitespace-nowrap space-x-1">
+            <button type="button" onclick="hapusJadwalKuliahAdmin(${idx})" class="px-2 py-1 rounded bg-rose-100 border-rose-300 text-rose-900 text-[10px] font-bold">Hapus</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  function openModalJadwalKuliah() {
+    const validMk = (adminData.mataKuliah || []).filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL');
+    const mkOpts = validMk.map(m => `<option value="${escapeHtml(m.KODE_MK)}">${escapeHtml(m.KODE_MK)} - ${escapeHtml(m.NAMA_MK)}</option>`).join('');
+    const kelasSet = [...new Set((adminData.mahasiswa || []).map(m => String(m.KELAS || '').trim().toUpperCase()).filter(Boolean))];
+    const kelasOpts = `<option value="SEMUA">SEMUA KELAS</option>` + kelasSet.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
+    const pertOpts = Array.from({ length: 16 }, (_, i) => `<option value="${i + 1}">Pertemuan ${i + 1}</option>`).join('');
+    const today = formatTanggalIndoToday();
+
+    Swal.fire({
+      title: 'Atur Jadwal Kuliah / Waktu Hadir',
+      html: `
+        <div class="text-left text-xs space-y-2">
+          <label class="font-bold">Kelas</label>
+          <select id="jk-kelas" class="w-full border p-2 rounded">${kelasOpts}</select>
+          <label class="font-bold">Mata Kuliah</label>
+          <select id="jk-mk" class="w-full border p-2 rounded">${mkOpts}</select>
+          <label class="font-bold">Pertemuan Ke-</label>
+          <select id="jk-pert" class="w-full border p-2 rounded">${pertOpts}</select>
+          <label class="font-bold">Tanggal Perkuliahan</label>
+          <input type="date" id="jk-tgl" value="${today}" class="w-full border p-2 rounded">
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="font-bold">Waktu Mulai</label>
+              <input type="time" id="jk-mulai" value="08:00" class="w-full border p-2 rounded">
+            </div>
+            <div>
+              <label class="font-bold">Waktu Selesai</label>
+              <input type="time" id="jk-selesai" value="10:00" class="w-full border p-2 rounded">
+            </div>
+          </div>
+        </div>
+      `,
+      showCancelButton: true,
+      confirmButtonText: 'Simpan Jadwal',
+      preConfirm: () => ({
+        kelas: document.getElementById('jk-kelas').value,
+        kodeMk: document.getElementById('jk-mk').value,
+        pertemuan: Number(document.getElementById('jk-pert').value),
+        tanggal: document.getElementById('jk-tgl').value,
+        jamMulai: document.getElementById('jk-mulai').value,
+        jamSelesai: document.getElementById('jk-selesai').value
+      })
+    }).then(r => {
+      if (!r.isConfirmed) return;
+      const list = getJadwalKuliahStore();
+      list.unshift(r.value);
+      saveJadwalKuliahStore(list);
+      renderTabelJadwalKuliahAdmin();
+      Swal.fire('Tersimpan', `Jadwal ${r.value.kodeMk} P${r.value.pertemuan} (${r.value.jamMulai}-${r.value.jamSelesai}) berhasil disimpan.`, 'success');
+    });
+  }
+
+  function hapusJadwalKuliahAdmin(idx) {
+    const list = getJadwalKuliahStore();
+    list.splice(idx, 1);
+    saveJadwalKuliahStore(list);
+    renderTabelJadwalKuliahAdmin();
+  }
+
+  function sinkronTombolAbsenMahasiswa() {
+    const btn = document.getElementById('btn-absen-jadwal');
+    const badge = document.getElementById('badge-jadwal-kuliah');
+    const teks = document.getElementById('teks-status-jadwal-kuliah');
+    if (!btn || !badge || !teks || !currentUser) return;
+
+    const kodeMk = String(document.getElementById('prep-mk')?.value || '').trim().toUpperCase();
+    const kelasMhs = String(currentUser.KELAS || '').trim().toUpperCase();
+    if (!kodeMk) {
+      btn.disabled = true;
+      badge.innerText = 'Pilih Mata Kuliah';
+      teks.innerText = '';
+      return;
+    }
+
+    const aktif = cariJadwalKuliahAktif(kodeMk, kelasMhs);
+    if (!aktif) {
+      btn.disabled = true;
+      badge.innerText = 'Tidak Ada Jadwal Aktif';
+      badge.className = 'text-[11px] px-3 py-1 rounded-full bg-slate-800 text-slate-300 border border-white/15';
+      teks.innerText = `Saat ini belum ada jadwal kuliah aktif untuk ${kodeMk} (${kelasMhs}).`;
+      return;
+    }
+
+    const store = getAbsensi16Store();
+    const sudah = Boolean(store[`${kodeMk}||${String(currentUser.NPM).trim()}||P${aktif.pertemuan}`]);
+    if (sudah) {
+      btn.disabled = true;
+      btn.innerText = `Sudah Hadir (P${aktif.pertemuan})`;
+      badge.innerText = `Tercatat Hadir P${aktif.pertemuan}`;
+      badge.className = 'text-[11px] px-3 py-1 rounded-full bg-emerald-500/25 text-emerald-100 border border-emerald-300/60';
+      teks.innerText = `Jadwal ${aktif.tanggal} • ${aktif.jamMulai} - ${aktif.jamSelesai}`;
+    } else {
+      btn.disabled = false;
+      btn.innerText = `Saya Hadir (P${aktif.pertemuan})`;
+      badge.innerText = `Jadwal Aktif: P${aktif.pertemuan} (${aktif.jamMulai}-${aktif.jamSelesai})`;
+      badge.className = 'text-[11px] px-3 py-1 rounded-full bg-sky-500/25 text-sky-100 border border-sky-300/60';
+      teks.innerText = `Klik tombol di atas untuk mencatat kehadiran pada ${kodeMk} Pertemuan ${aktif.pertemuan}.`;
+    }
+  }
+
+  function submitAbsenSesuaiJadwal() {
+    if (!currentUser) return;
+    const kodeMk = String(document.getElementById('prep-mk')?.value || '').trim().toUpperCase();
+    const aktif = cariJadwalKuliahAktif(kodeMk, currentUser.KELAS);
+    if (!aktif) {
+      return Swal.fire('Di Luar Jadwal', 'Saat ini tidak ada jadwal perkuliahan aktif.', 'warning');
+    }
+    const store = getAbsensi16Store();
+    store[`${kodeMk}||${String(currentUser.NPM).trim()}||P${aktif.pertemuan}`] = 'H';
+    saveAbsensi16Store(store);
+    sinkronTombolAbsenMahasiswa();
+    Swal.fire('Kehadiran Tercatat', `Anda tercatat HADIR (H) pada ${kodeMk} Pertemuan ${aktif.pertemuan}.`, 'success');
   }
 
   function initDropdowns16() {
     const validMk = (adminData.mataKuliah || []).filter(m => String(m.KODE_MK).trim().toUpperCase() !== 'TOTAL');
-    const mkOptsOnly = validMk.map(m => `<option value="${escapeHtml(m.KODE_MK)}">${escapeHtml(m.KODE_MK)} - ${escapeHtml(m.NAMA_MK)}</option>`).join('');
-    const kelasSet = [...new Set((adminData.mahasiswa || []).map(m => String(m.KELAS ?? '').trim().toUpperCase()).filter(k => k && k !== '-'))];
+    const mkOpts = validMk.map(m => `<option value="${escapeHtml(m.KODE_MK)}">${escapeHtml(m.KODE_MK)} - ${escapeHtml(m.NAMA_MK)}</option>`).join('');
+    const kelasSet = [...new Set((adminData.mahasiswa || []).map(m => String(m.KELAS || '').trim().toUpperCase()).filter(k => k && k !== '-'))];
     const kelasOpts = `<option value="ALL">Semua Kelas</option>` + kelasSet.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
+    const pertOpts = Array.from({ length: 16 }, (_, i) => `<option value="${i + 1}">Pertemuan ${i + 1}</option>`).join('');
 
     const absMk = document.getElementById('filter-abs16-mk');
     const absKls = document.getElementById('filter-abs16-kelas');
     const matMk = document.getElementById('mat16-mk');
-    const matP = document.getElementById('mat16-pertemuan');
-
-    if (absMk && !absMk.innerHTML.trim()) absMk.innerHTML = mkOptsOnly || `<option value="">-- Belum Ada MK --</option>`;
-    if (absKls && !absKls.innerHTML.trim()) absKls.innerHTML = kelasOpts;
-    if (matMk && !matMk.innerHTML.trim()) matMk.innerHTML = mkOptsOnly || `<option value="">-- Belum Ada MK --</option>`;
-    if (matP && !matP.innerHTML.trim()) {
-      matP.innerHTML = Array.from({ length: 16 }, (_, i) => `<option value="${i + 1}">Pertemuan ${i + 1}</option>`).join('');
-    }
+    const matPert = document.getElementById('mat16-pertemuan');
+    if (absMk) absMk.innerHTML = mkOpts || `<option value="">-- Belum Ada MK --</option>`;
+    if (absKls) absKls.innerHTML = kelasOpts;
+    if (matMk) matMk.innerHTML = mkOpts || `<option value="">-- Belum Ada MK --</option>`;
+    if (matPert) matPert.innerHTML = pertOpts;
   }
 
   function renderAbsensi16Table() {
-    initDropdowns16();
-    const mk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
-    const kls = String(document.getElementById('filter-abs16-kelas')?.value || 'ALL').trim().toUpperCase();
     const tbody = document.getElementById('tbody-absensi16');
     if (!tbody) return;
-
-    if (!mk) {
-      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Pilih Mata Kuliah terlebih dahulu.</td></tr>`;
-      return;
-    }
-
-    const students = (adminData.mahasiswa || []).filter(m => kls === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === kls);
+    const kodeMk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
+    const filterKelas = String(document.getElementById('filter-abs16-kelas')?.value || 'ALL').trim().toUpperCase();
+    const students = (adminData.mahasiswa || []).filter(m => filterKelas === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === filterKelas);
     const store = getAbsensi16Store();
-    const absMap = store[mk] || {};
 
-    if (students.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Tidak ada mahasiswa pada kelas ini.</td></tr>`;
+    if (!kodeMk || students.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="21" class="p-6 text-slate-500">Pilih mata kuliah dan kelas yang memiliki data mahasiswa.</td></tr>`;
       return;
     }
 
     tbody.innerHTML = students.map((m, idx) => {
       const npm = String(m.NPM || '').trim();
-      const rec = absMap[npm] || Array(16).fill('');
-      const hadirCount = rec.filter(v => String(v).toUpperCase() === 'H').length;
-      const cells = Array.from({ length: 16 }, (_, i) => {
-        const val = String(rec[i] || '').toUpperCase();
-        return `
-          <td class="p-1 col-compact">
-            <select onchange="setAbsensi16Cell('${escapeHtml(mk)}','${escapeHtml(npm)}',${i},this.value)" class="border rounded px-0.5 py-0.5 text-[10px] font-bold">
-              <option value="" ${val === '' ? 'selected' : ''}>-</option>
-              <option value="H" ${val === 'H' ? 'selected' : ''}>H</option>
-              <option value="I" ${val === 'I' ? 'selected' : ''}>I</option>
-              <option value="S" ${val === 'S' ? 'selected' : ''}>S</option>
-              <option value="A" ${val === 'A' ? 'selected' : ''}>A</option>
-            </select>
-          </td>`;
-      }).join('');
-      return `
-        <tr>
-          <td class="p-2 col-compact">${idx + 1}</td>
-          <td class="p-2 col-compact font-mono">${escapeHtml(npm)}</td>
-          <td class="p-2 col-nama-wide cell-left">${escapeHtml(m.NAMA || '-')}</td>
-          <td class="p-2 col-kelas">${escapeHtml(m.KELAS || '-')}</td>
-          ${cells}
-          <td class="p-2 col-compact font-extrabold text-emerald-700">${hadirCount}/16</td>
-        </tr>`;
+      let hadir = 0;
+      const cols = [];
+      for (let p = 1; p <= 16; p++) {
+        const val = store[`${kodeMk}||${npm}||P${p}`] || '';
+        if (val === 'H') hadir++;
+        cols.push(`<td class="p-1 col-compact"><input type="checkbox" class="abs16-cb w-4 h-4 accent-emerald-600 cursor-pointer" data-npm="${escapeHtml(npm)}" data-p="${p}" ${val === 'H' ? 'checked' : ''} onchange="onAbs16Toggle(this)"></td>`);
+      }
+      return `<tr>
+        <td class="p-2 col-compact font-bold">${idx + 1}</td>
+        <td class="p-2 col-compact font-mono font-bold cell-left">${escapeHtml(npm)}</td>
+        <td class="p-2 col-nama-wide cell-left font-bold">${escapeHtml(m.NAMA || '-')}</td>
+        <td class="p-2 col-kelas font-bold">${escapeHtml(m.KELAS || '-')}</td>
+        ${cols.join('')}
+        <td class="p-2 col-compact font-extrabold text-emerald-700" id="abs16-total-${escapeHtml(npm)}">${hadir}/16</td>
+      </tr>`;
     }).join('');
   }
 
-  function setAbsensi16Cell(mk, npm, idx, val) {
-    const store = getAbsensi16Store();
-    if (!store[mk]) store[mk] = {};
-    if (!Array.isArray(store[mk][npm])) store[mk][npm] = Array(16).fill('');
-    store[mk][npm][idx] = String(val || '').toUpperCase();
-    saveAbsensi16Store(store);
-    renderAbsensi16Table();
-  }
-
-  function openModalAutoFillAbsensi() {
-    const mk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
-    const kls = String(document.getElementById('filter-abs16-kelas')?.value || 'ALL').trim().toUpperCase();
-    if (!mk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
-
-    const opts = Array.from({ length: 16 }, (_, i) => `<option value="${i}">Pertemuan ${i + 1}</option>`).join('');
-    Swal.fire({
-      title: 'Isi Otomatis "H" Semua Mahasiswa',
-      html: `<select id="swal-auto-abs-p" class="w-full border p-2.5 rounded font-bold">${opts}</select>`,
-      showCancelButton: true,
-      confirmButtonText: 'Isi Hadir Semua'
-    }).then(r => {
-      if (!r.isConfirmed) return;
-      const pIdx = Number(document.getElementById('swal-auto-abs-p').value || 0);
-      const store = getAbsensi16Store();
-      if (!store[mk]) store[mk] = {};
-      (adminData.mahasiswa || [])
-        .filter(m => kls === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === kls)
-        .forEach(m => {
-          const npm = String(m.NPM || '').trim();
-          if (!Array.isArray(store[mk][npm])) store[mk][npm] = Array(16).fill('');
-          store[mk][npm][pIdx] = 'H';
-        });
-      saveAbsensi16Store(store);
-      renderAbsensi16Table();
-      Swal.fire('Berhasil', `Semua mahasiswa diisi "H" pada Pertemuan ${pIdx + 1}.`, 'success');
-    });
+  function onAbs16Toggle(el) {
+    const npm = el.getAttribute('data-npm');
+    const cbs = document.querySelectorAll(`.abs16-cb[data-npm="${CSS.escape(npm)}"]`);
+    let h = 0; cbs.forEach(c => { if (c.checked) h++; });
+    const tot = document.getElementById(`abs16-total-${npm}`);
+    if (tot) tot.innerText = `${h}/16`;
   }
 
   function saveAbsensi16Batch() {
-    Swal.fire('Tersimpan', 'Data absensi 16 pertemuan berhasil disimpan.', 'success');
-  }
-
-  function exportAbsensi16Excel() {
-    const mk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
-    const kls = String(document.getElementById('filter-abs16-kelas')?.value || 'ALL').trim().toUpperCase();
-    if (!mk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
+    const kodeMk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
+    if (!kodeMk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
     const store = getAbsensi16Store();
-    const absMap = store[mk] || {};
-    const rows = (adminData.mahasiswa || [])
-      .filter(m => kls === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === kls)
-      .map((m, idx) => {
-        const npm = String(m.NPM || '').trim();
-        const rec = absMap[npm] || Array(16).fill('');
-        const row = { NO: idx + 1, NPM: npm, NAMA: m.NAMA || '-', KELAS: m.KELAS || '-', KODE_MK: mk };
-        for (let i = 0; i < 16; i++) row[`P${i + 1}`] = rec[i] || '';
-        row.TOTAL_HADIR = rec.filter(v => String(v).toUpperCase() === 'H').length;
-        return row;
-      });
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Absensi_16');
-    XLSX.writeFile(wb, `Absensi_16_${mk}_${kls}.xlsx`);
+    document.querySelectorAll('.abs16-cb').forEach(cb => {
+      const npm = cb.getAttribute('data-npm');
+      const p = cb.getAttribute('data-p');
+      if (cb.checked) store[`${kodeMk}||${npm}||P${p}`] = 'H';
+      else delete store[`${kodeMk}||${npm}||P${p}`];
+    });
+    saveAbsensi16Store(store);
+    Swal.fire('Tersimpan', `Data absensi 16 pertemuan (${kodeMk}) berhasil disimpan.`, 'success');
   }
 
-  async function uploadMateri16Admin() {
-    initDropdowns16();
-    const mk = String(document.getElementById('mat16-mk')?.value || '').trim().toUpperCase();
-    const pertemuan = Number(document.getElementById('mat16-pertemuan')?.value || 1);
-    const judul = String(document.getElementById('mat16-judul')?.value || '').trim() || `Materi Pertemuan ${pertemuan}`;
-    const fileInp = document.getElementById('mat16-file');
-    const file = fileInp && fileInp.files && fileInp.files[0] ? fileInp.files[0] : null;
-    if (!mk || !file) return Swal.fire('Lengkapi Data', 'Pilih Mata Kuliah dan file materi terlebih dahulu.', 'warning');
-    if (file.size > 50 * 1024 * 1024) return Swal.fire('Ukuran Terlalu Besar', 'Maksimal ukuran file materi adalah 50 MB.', 'warning');
-
-    Swal.fire({ title: 'Menyimpan Materi...', text: file.name, allowOutsideClick: false, didOpen: () => Swal.showLoading() });
-
-    const reader = new FileReader();
-    reader.onload = async evt => {
-      const id = 'MAT-' + Date.now();
-      const fullItem = {
-        id,
-        KODE_MK: mk,
-        PERTEMUAN: pertemuan,
-        JUDUL: judul,
-        FILE_NAME: file.name,
-        FILE_SIZE: file.size,
-        FILE_DATA: evt.target.result,
-        UPLOADED_AT: new Date().toLocaleString('id-ID')
-      };
-
-      try {
-        await idbPutMateri(fullItem);
-      } catch (e) {
-        Swal.close();
-        return Swal.fire('Gagal Menyimpan File', 'Browser gagal menyimpan ke penyimpanan lokal IndexedDB: ' + (e.message || e), 'error');
-      }
-
-      const list = getMateri16List();
-      list.push({
-        id,
-        KODE_MK: mk,
-        PERTEMUAN: pertemuan,
-        JUDUL: judul,
-        FILE_NAME: file.name,
-        FILE_SIZE: file.size,
-        UPLOADED_AT: fullItem.UPLOADED_AT
-      });
-      saveMateri16List(list);
-
-      if (fileInp) fileInp.value = '';
-      if (document.getElementById('mat16-judul')) document.getElementById('mat16-judul').value = '';
-      Swal.close();
-      renderMateri16AdminTable();
-      Swal.fire('Berhasil', `Materi "${judul}" (${(file.size / (1024 * 1024)).toFixed(2)} MB) berhasil diupload ke Pertemuan ${pertemuan}.`, 'success');
-    };
-    reader.onerror = () => {
-      Swal.close();
-      Swal.fire('Gagal Membaca File', 'File tidak dapat dibaca oleh browser.', 'error');
-    };
-    reader.readAsDataURL(file);
-  }
-
-  function renderMateri16AdminTable() {
-    initDropdowns16();
-    const mk = String(document.getElementById('mat16-mk')?.value || '').trim().toUpperCase();
-    const tbody = document.getElementById('tbody-materi16-admin');
-    if (!tbody) return;
-    const list = getMateri16List().filter(x => !mk || x.KODE_MK === mk).sort((a, b) => a.PERTEMUAN - b.PERTEMUAN);
-    if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-slate-500">Belum ada materi yang diupload untuk mata kuliah ini.</td></tr>`;
-      return;
-    }
-    tbody.innerHTML = list.map(item => `
-      <tr>
-        <td class="p-2.5 col-compact font-bold text-emerald-700">${escapeHtml(item.KODE_MK)}</td>
-        <td class="p-2.5 col-compact font-bold">Pertemuan ${item.PERTEMUAN}</td>
-        <td class="p-2.5 col-nama-wide cell-left">${escapeHtml(item.JUDUL)}</td>
-        <td class="p-2.5 col-compact font-mono text-[11px]">${escapeHtml(item.FILE_NAME)}</td>
-        <td class="p-2.5 col-compact space-x-1 whitespace-nowrap">
-          <button type="button" onclick="downloadMateri16ById('${escapeHtml(item.id)}')" class="px-2 py-1 rounded bg-sky-100 border-sky-300 text-sky-900 text-[11px] font-bold">Download</button>
-          <button type="button" onclick="deleteMateri16ById('${escapeHtml(item.id)}')" class="px-2 py-1 rounded bg-rose-100 border-rose-300 text-rose-900 text-[11px] font-bold">Hapus</button>
-        </td>
-      </tr>`).join('');
-  }
-
-  async function downloadMateri16ById(id) {
-    let item = null;
-    try {
-      item = await idbGetMateriById(id);
-    } catch (e) {}
-    if (!item || !item.FILE_DATA) {
-      item = getMateri16List().find(x => x.id === id);
-    }
-    if (!item || !item.FILE_DATA) {
-      return Swal.fire('File Tidak Ditemukan', 'Data file tidak tersedia di penyimpanan browser ini.', 'error');
-    }
-    downloadDataUrlAsBlob(item.FILE_DATA, item.FILE_NAME || 'materi');
-  }
-
-  async function deleteMateri16ById(id) {
-    try { await idbDeleteMateri(id); } catch (e) {}
-    saveMateri16List(getMateri16List().filter(x => x.id !== id));
-    renderMateri16AdminTable();
-  }
-
-  function modalStudentDownloadMateri16() {
-    const mk = String(document.getElementById('prep-mk')?.value || '').trim().toUpperCase();
-    const list = getMateri16List().filter(x => x.KODE_MK === mk).sort((a, b) => a.PERTEMUAN - b.PERTEMUAN);
-    if (list.length === 0) {
-      return Swal.fire('Belum Ada Materi', `Belum ada materi pertemuan 1 - 16 yang diupload untuk ${mk}.`, 'info');
-    }
-    const htmlList = list.map(item => `
-      <div class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-100 border border-slate-300 text-left text-xs">
-        <div>
-          <strong class="text-emerald-800">Pertemuan ${item.PERTEMUAN}: ${escapeHtml(item.JUDUL)}</strong><br>
-          <span class="text-slate-600 font-mono text-[10px]">${escapeHtml(item.FILE_NAME)}</span>
-        </div>
-        <button type="button" onclick="downloadMateri16ById('${escapeHtml(item.id)}')" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold text-[11px]">Download</button>
-      </div>`).join('');
-    Swal.fire({ title: `Download Materi (${mk})`, width: '560px', html: `<div class="space-y-2 max-h-80 overflow-y-auto">${htmlList}</div>`, confirmButtonText: 'Tutup' });
-  }
-
-  function modalStudentAbsen16() {
-    if (!currentUser) return;
-    const mk = String(document.getElementById('prep-mk')?.value || '').trim().toUpperCase();
-    const opts = Array.from({ length: 16 }, (_, i) => `<option value="${i}">Pertemuan ${i + 1}</option>`).join('');
+  function openModalAutoFillAbsensi() {
+    const kodeMk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
+    const filterKelas = String(document.getElementById('filter-abs16-kelas')?.value || 'ALL').trim().toUpperCase();
+    if (!kodeMk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
+    const pertOpts = Array.from({ length: 16 }, (_, i) => `<option value="${i + 1}">Pertemuan ${i + 1}</option>`).join('');
     Swal.fire({
-      title: `Isi Kehadiran (${mk})`,
-      html: `<div class="space-y-3 text-left text-xs">
-        <p><strong>${escapeHtml(currentUser.NAMA)}</strong> (${escapeHtml(currentUser.NPM)})</p>
-        <label class="block font-bold">Pilih Pertemuan:</label>
-        <select id="swal-mhs-abs-p" class="w-full border p-2.5 rounded font-bold">${opts}</select>
-      </div>`,
+      title: 'Isi Otomatis "H" Semua Mahasiswa',
+      html: `<select id="swal-auto-pert" class="w-full border p-2 rounded font-bold">${pertOpts}</select>`,
       showCancelButton: true,
-      confirmButtonText: 'Saya Hadir (H)'
+      confirmButtonText: 'Isi Semua H'
     }).then(r => {
       if (!r.isConfirmed) return;
-      const pIdx = Number(document.getElementById('swal-mhs-abs-p').value || 0);
+      const p = Number(document.getElementById('swal-auto-pert').value);
       const store = getAbsensi16Store();
-      if (!store[mk]) store[mk] = {};
-      const npm = String(currentUser.NPM || '').trim();
-      if (!Array.isArray(store[mk][npm])) store[mk][npm] = Array(16).fill('');
-      store[mk][npm][pIdx] = 'H';
+      (adminData.mahasiswa || []).filter(m => filterKelas === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === filterKelas)
+        .forEach(m => { store[`${kodeMk}||${String(m.NPM).trim()}||P${p}`] = 'H'; });
       saveAbsensi16Store(store);
-      Swal.fire('Kehadiran Tercatat', `Kehadiran Anda (H) pada ${mk} Pertemuan ${pIdx + 1} berhasil disimpan.`, 'success');
+      renderAbsensi16Table();
+      Swal.fire('Selesai', `Pertemuan ${p} diisi Hadir (H) untuk semua mahasiswa.`, 'success');
     });
   }
 
-// ==================== JADWAL KULIAH / WAKTU HADIR (DASHBOARD ADMIN & MAHASISWA) ====================
-const KEY_JADWAL_KULIAH = "CBT_JADWAL_KULIAH_V1";
-
-function getJadwalKuliahList() {
-  try {
-    const raw = localStorage.getItem(KEY_JADWAL_KULIAH);
-    return raw ? JSON.parse(raw) : [];
-  } catch (e) {
-    return [];
+  function exportAbsensi16Excel() {
+    const kodeMk = String(document.getElementById('filter-abs16-mk')?.value || '').trim().toUpperCase();
+    const filterKelas = String(document.getElementById('filter-abs16-kelas')?.value || 'ALL').trim().toUpperCase();
+    const store = getAbsensi16Store();
+    const students = (adminData.mahasiswa || []).filter(m => filterKelas === 'ALL' || String(m.KELAS || '').trim().toUpperCase() === filterKelas);
+    if (!kodeMk || students.length === 0) return Swal.fire('Data Kosong', 'Tidak ada data absensi untuk diekspor.', 'info');
+    const rows = students.map((m, idx) => {
+      const npm = String(m.NPM || '').trim();
+      const row = { NO: idx + 1, KODE_MK: kodeMk, NPM: npm, NAMA: m.NAMA, KELAS: m.KELAS };
+      let h = 0;
+      for (let p = 1; p <= 16; p++) {
+        const v = store[`${kodeMk}||${npm}||P${p}`] || '';
+        if (v === 'H') h++;
+        row[`P${p}`] = v;
+      }
+      row.TOTAL_HADIR = h;
+      return row;
+    });
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Absensi_16P');
+    XLSX.writeFile(wb, `Absensi_16P_${kodeMk}_${filterKelas}.xlsx`);
   }
-}
 
-function saveJadwalKuliahList(list) {
-  localStorage.setItem(KEY_JADWAL_KULIAH, JSON.stringify(list || []));
-}
+  async function uploadMateri16Admin() {
+    const kodeMk = String(document.getElementById('mat16-mk')?.value || '').trim().toUpperCase();
+    const pertemuan = Number(document.getElementById('mat16-pertemuan')?.value || 1);
+    const judul = String(document.getElementById('mat16-judul')?.value || '').trim() || `Materi Pertemuan ${pertemuan}`;
+    const inp = document.getElementById('mat16-file');
+    const file = inp && inp.files && inp.files[0];
+    if (!kodeMk) return Swal.fire('Pilih MK', 'Pilih mata kuliah terlebih dahulu.', 'warning');
+    if (!file) return Swal.fire('Pilih File', 'Silakan pilih file materi (maks. 50 MB).', 'warning');
+    if (file.size > 50 * 1024 * 1024) return Swal.fire('Terlalu Besar', 'Maksimal ukuran file materi 50 MB.', 'warning');
 
-function getAllKelasOptionsHtml(selectedVal) {
-  const kelasSet = new Set();
-  const listMhs = (typeof adminData !== "undefined" && Array.isArray(adminData.mahasiswa)) ? adminData.mahasiswa : [];
-  listMhs.forEach(m => {
-    const k = String(m.KELAS || "").trim().toUpperCase();
-    if (k && k !== "-") kelasSet.add(k);
-  });
-  const arr = ["SEMUA", ...Array.from(kelasSet).sort()];
-  return arr.map(k => `<option value="${k}" ${String(selectedVal || "").toUpperCase() === k ? "selected" : ""}>${k}</option>`).join("");
-}
-
-function getAllMkOptionsHtml(selectedVal) {
-  const listMk = (typeof adminData !== "undefined" && Array.isArray(adminData.mataKuliah)) ? adminData.mataKuliah : [];
-  return listMk
-    .filter(m => String(m.KODE_MK || "").trim().toUpperCase() !== "TOTAL")
-    .map(m => {
-      const kode = String(m.KODE_MK || "").trim().toUpperCase();
-      const sel = String(selectedVal || "").trim().toUpperCase() === kode ? "selected" : "";
-      return `<option value="${kode}" ${sel}>${kode} - ${m.NAMA_MK || ""}</option>`;
-    })
-    .join("");
-}
-
-function cekStatusJadwalKuliah(item) {
-  if (!item || !item.tanggal || !item.mulai || !item.selesai) {
-    return { status: "BELUM_DIATUR", label: "Belum Diatur", cls: "bg-slate-200 text-slate-700" };
+    Swal.fire({ title: 'Menyimpan File Materi...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+    const reader = new FileReader();
+    reader.onload = async evt => {
+      try {
+        const item = {
+          id: 'MAT-' + Date.now(),
+          kodeMk,
+          pertemuan,
+          judul,
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          dataUrl: evt.target.result,
+          uploadedAt: new Date().toLocaleString('id-ID')
+        };
+        await idbPutMateri(item);
+        inp.value = '';
+        document.getElementById('mat16-judul').value = '';
+        await renderMateri16AdminTable();
+        Swal.fire('Berhasil', `Materi "${judul}" (Pertemuan ${pertemuan}) berhasil diupload.`, 'success');
+      } catch (err) {
+        Swal.fire('Gagal Menyimpan', 'Browser gagal menyimpan file: ' + (err.message || err), 'error');
+      }
+    };
+    reader.onerror = () => Swal.fire('Gagal Membaca File', 'Tidak dapat membaca file yang dipilih.', 'error');
+    reader.readAsDataURL(file);
   }
-  const now = new Date();
-  const start = new Date(`${item.tanggal}T${item.mulai}:00`);
-  const end = new Date(`${item.tanggal}T${item.selesai}:59`);
-  if (now >= start && now <= end) {
-    return { status: "BUKA", label: "WAKTU HADIR BUKA", cls: "bg-emerald-100 text-emerald-800 border border-emerald-400" };
-  }
-  if (now < start) {
-    return { status: "BELUM_MULAI", label: "Belum Mulai", cls: "bg-amber-100 text-amber-800 border border-amber-400" };
-  }
-  return { status: "TUTUP", label: "Selesai / Tutup", cls: "bg-rose-100 text-rose-800 border border-rose-400" };
-}
 
-function renderTabelJadwalKuliahAdmin() {
-  const tbody = document.getElementById("tbody-jadwal-kuliah-dashboard");
-  if (!tbody) return;
-  const list = getJadwalKuliahList();
-  if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="p-3 text-center text-slate-500">Belum ada jadwal kuliah yang diatur. Klik tombol "+ Atur Jadwal Kuliah".</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = list.map((item, idx) => {
-    const st = cekStatusJadwalKuliah(item);
-    return `
+  async function renderMateri16AdminTable() {
+    const tbody = document.getElementById('tbody-materi16-admin');
+    if (!tbody) return;
+    const kodeMk = String(document.getElementById('mat16-mk')?.value || '').trim().toUpperCase();
+    let list = [];
+    try {
+      const all = await idbGetAllMateri();
+      list = all.filter(x => !kodeMk || x.kodeMk === kodeMk).sort((a, b) => a.pertemuan - b.pertemuan);
+    } catch (e) {
+      list = getMateri16Store().filter(x => !kodeMk || x.kodeMk === kodeMk).sort((a, b) => a.pertemuan - b.pertemuan);
+    }
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-slate-500">Belum ada materi diupload untuk mata kuliah ini.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list.map(m => `
       <tr>
-        <td class="p-2 font-bold">${item.kelas || "SEMUA"}</td>
-        <td class="p-2 font-bold text-emerald-700">${item.kodeMk}</td>
-        <td class="p-2">Pertemuan ${item.pertemuan}</td>
-        <td class="p-2 font-mono">${item.tanggal}</td>
-        <td class="p-2 font-mono">${item.mulai} - ${item.selesai}</td>
-        <td class="p-2"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${st.cls}">${st.label}</span></td>
-        <td class="p-2 whitespace-nowrap space-x-1">
-          <button type="button" onclick="openModalJadwalKuliah(${idx})" class="px-2 py-1 rounded bg-sky-100 border border-sky-300 text-sky-900 text-[10px] font-bold">Edit</button>
-          <button type="button" onclick="hapusJadwalKuliah(${idx})" class="px-2 py-1 rounded bg-rose-100 border border-rose-300 text-rose-900 text-[10px] font-bold">Hapus</button>
+        <td class="p-2 col-compact font-bold text-emerald-700">${escapeHtml(m.kodeMk)}</td>
+        <td class="p-2 col-compact font-bold">P${m.pertemuan}</td>
+        <td class="p-2 col-nama-wide cell-left font-bold">${escapeHtml(m.judul)}</td>
+        <td class="p-2 col-compact font-mono text-[11px]">${escapeHtml(m.fileName)}</td>
+        <td class="p-2 col-compact whitespace-nowrap space-x-1">
+          <button type="button" onclick="downloadMateri16ById('${m.id}')" class="px-2 py-1 rounded bg-sky-100 border-sky-300 text-sky-900 text-[10px] font-bold">Download</button>
+          <button type="button" onclick="deleteMateri16ById('${m.id}')" class="px-2 py-1 rounded bg-rose-100 border-rose-300 text-rose-900 text-[10px] font-bold">Hapus</button>
         </td>
       </tr>
-    `;
-  }).join("");
-}
+    `).join('');
+  }
 
-function openModalJadwalKuliah(editIdx = null) {
-  const list = getJadwalKuliahList();
-  const data = editIdx !== null && list[editIdx] ? list[editIdx] : {
-    kelas: "SEMUA",
-    kodeMk: "",
-    pertemuan: 1,
-    tanggal: new Date().toISOString().slice(0, 10),
-    mulai: "08:00",
-    selesai: "10:00"
-  };
+  async function downloadMateri16ById(id) {
+    try {
+      const m = await idbGetMateriById(id);
+      if (!m || !m.dataUrl) {
+        const legacy = getMateri16Store().find(x => x.id === id);
+        if (legacy && legacy.dataUrl) return downloadDataUrlAsBlob(legacy.dataUrl, legacy.fileName);
+        return Swal.fire('Tidak Ditemukan', 'File materi tidak ditemukan di penyimpanan browser.', 'warning');
+      }
+      downloadDataUrlAsBlob(m.dataUrl, m.fileName);
+    } catch (e) {
+      Swal.fire('Gagal', 'Tidak dapat mengunduh materi: ' + (e.message || e), 'error');
+    }
+  }
 
-  const pertOpts = Array.from({ length: 16 }, (_, i) => {
-    const p = i + 1;
-    return `<option value="${p}" ${Number(data.pertemuan) === p ? "selected" : ""}>Pertemuan ${p}</option>`;
-  }).join("");
+  async function deleteMateri16ById(id) {
+    try {
+      await idbDeleteMateri(id);
+    } catch (e) {}
+    saveMateri16Store(getMateri16Store().filter(x => x.id !== id));
+    await renderMateri16AdminTable();
+  }
 
-  Swal.fire({
-    title: editIdx !== null ? "Edit Jadwal Kuliah" : "Atur Jadwal Kuliah / Waktu Hadir",
-    html: `
-      <div class="space-y-3 text-left text-xs font-bold">
+  async function modalStudentDownloadMateri16() {
+    const kodeMk = String(document.getElementById('prep-mk')?.value || '').trim().toUpperCase();
+    let list = [];
+    try {
+      const all = await idbGetAllMateri();
+      list = all.filter(x => x.kodeMk === kodeMk).sort((a, b) => a.pertemuan - b.pertemuan);
+    } catch (e) {
+      list = getMateri16Store().filter(x => x.kodeMk === kodeMk).sort((a, b) => a.pertemuan - b.pertemuan);
+    }
+    if (list.length === 0) {
+      return Swal.fire('Belum Ada Materi', `Belum ada materi pertemuan 1 - 16 yang diupload untuk ${kodeMk}.`, 'info');
+    }
+    const html = list.map(m => `
+      <div class="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-left text-xs">
         <div>
-          <label class="block mb-1">Kelas</label>
-          <select id="jk-kelas" class="w-full border rounded-lg p-2">${getAllKelasOptionsHtml(data.kelas)}</select>
+          <div class="font-extrabold text-emerald-800">Pertemuan ${m.pertemuan}: ${escapeHtml(m.judul)}</div>
+          <div class="text-[11px] text-slate-600 font-mono">${escapeHtml(m.fileName)}</div>
         </div>
-        <div>
-          <label class="block mb-1">Mata Kuliah</label>
-          <select id="jk-mk" class="w-full border rounded-lg p-2">${getAllMkOptionsHtml(data.kodeMk)}</select>
-        </div>
-        <div>
-          <label class="block mb-1">Pertemuan (1 - 16)</label>
-          <select id="jk-pertemuan" class="w-full border rounded-lg p-2">${pertOpts}</select>
-        </div>
-        <div>
-          <label class="block mb-1">Tanggal Perkuliahan</label>
-          <input type="date" id="jk-tanggal" value="${data.tanggal}" class="w-full border rounded-lg p-2">
-        </div>
-        <div class="grid grid-cols-2 gap-2">
-          <div>
-            <label class="block mb-1">Waktu Mulai</label>
-            <input type="time" id="jk-mulai" value="${data.mulai}" class="w-full border rounded-lg p-2">
-          </div>
-          <div>
-            <label class="block mb-1">Waktu Selesai</label>
-            <input type="time" id="jk-selesai" value="${data.selesai}" class="w-full border rounded-lg p-2">
-          </div>
-        </div>
+        <button type="button" onclick="downloadMateri16ById('${m.id}')" class="px-3 py-1.5 rounded-lg bg-sky-600 text-white text-[11px] font-bold">Download</button>
       </div>
-    `,
-    showCancelButton: true,
-    confirmButtonText: "Simpan Jadwal",
-    cancelButtonText: "Batal",
-    preConfirm: () => {
-      const kelas = document.getElementById("jk-kelas").value;
-      const kodeMk = document.getElementById("jk-mk").value;
-      const pertemuan = Number(document.getElementById("jk-pertemuan").value || 1);
-      const tanggal = document.getElementById("jk-tanggal").value;
-      const mulai = document.getElementById("jk-mulai").value;
-      const selesai = document.getElementById("jk-selesai").value;
-      if (!kodeMk || !tanggal || !mulai || !selesai) {
-        Swal.showValidationMessage("Lengkapi Mata Kuliah, Tanggal, dan Waktu perkuliahan.");
-        return false;
-      }
-      if (mulai >= selesai) {
-        Swal.showValidationMessage("Waktu mulai harus lebih awal dari waktu selesai.");
-        return false;
-      }
-      return { kelas, kodeMk, pertemuan, tanggal, mulai, selesai };
-    }
-  }).then(res => {
-    if (!res.isConfirmed || !res.value) return;
-    const arr = getJadwalKuliahList();
-    if (editIdx !== null && arr[editIdx]) {
-      arr[editIdx] = res.value;
-    } else {
-      arr.push(res.value);
-    }
-    saveJadwalKuliahList(arr);
-    renderTabelJadwalKuliahAdmin();
-    sinkronTombolAbsenMahasiswa();
-    Swal.fire("Tersimpan", "Jadwal kuliah & waktu hadir berhasil diperbarui.", "success");
-  });
-}
-
-function hapusJadwalKuliah(idx) {
-  Swal.fire({
-    title: "Hapus jadwal kuliah ini?",
-    icon: "warning",
-    showCancelButton: true,
-    confirmButtonText: "Ya, Hapus",
-    cancelButtonText: "Batal"
-  }).then(r => {
-    if (!r.isConfirmed) return;
-    const arr = getJadwalKuliahList();
-    arr.splice(idx, 1);
-    saveJadwalKuliahList(arr);
-    renderTabelJadwalKuliahAdmin();
-    sinkronTombolAbsenMahasiswa();
-  });
-}
-
-function cariJadwalAktifMahasiswa() {
-  const mk = String(document.getElementById("prep-mk")?.value || "").trim().toUpperCase();
-  const kelas = String((typeof currentUser !== "undefined" && currentUser ? currentUser.KELAS : "") || "").trim().toUpperCase();
-  const list = getJadwalKuliahList().filter(item =>
-    String(item.kodeMk || "").trim().toUpperCase() === mk &&
-    (String(item.kelas || "").toUpperCase() === "SEMUA" || String(item.kelas || "").toUpperCase() === kelas)
-  );
-  if (!list.length) return null;
-  const openOne = list.find(it => cekStatusJadwalKuliah(it).status === "BUKA");
-  return openOne || list[list.length - 1];
-}
-
-function sinkronTombolAbsenMahasiswa() {
-  const btn = document.getElementById("btn-absen-jadwal");
-  const badge = document.getElementById("badge-jadwal-kuliah");
-  const teks = document.getElementById("teks-status-jadwal-kuliah");
-  if (!btn || !badge || !teks) return;
-
-  const jadwal = cariJadwalAktifMahasiswa();
-  if (!jadwal) {
-    btn.disabled = true;
-    badge.className = "text-[11px] px-3 py-1 rounded-full bg-slate-800 text-slate-300 border border-white/15";
-    badge.textContent = "Belum Ada Jadwal";
-    teks.textContent = "Admin belum mengatur jadwal perkuliahan untuk mata kuliah & kelas ini.";
-    return;
+    `).join('');
+    Swal.fire({
+      title: `Materi ${kodeMk} (Pertemuan 1 - 16)`,
+      width: '600px',
+      html: `<div class="space-y-2 max-h-[60vh] overflow-y-auto">${html}</div>`,
+      confirmButtonText: 'Tutup'
+    });
   }
-
-  const st = cekStatusJadwalKuliah(jadwal);
-  badge.textContent = `P${jadwal.pertemuan} • ${jadwal.tanggal} (${jadwal.mulai}-${jadwal.selesai})`;
-
-  if (st.status === "BUKA") {
-    btn.disabled = false;
-    badge.className = "text-[11px] px-3 py-1 rounded-full bg-emerald-500/25 text-emerald-100 border border-emerald-300/60";
-    teks.textContent = `Waktu hadir DIBUKA untuk Pertemuan ${jadwal.pertemuan}. Silakan klik "Saya Hadir".`;
-  } else if (st.status === "BELUM_MULAI") {
-    btn.disabled = true;
-    badge.className = "text-[11px] px-3 py-1 rounded-full bg-amber-500/25 text-amber-100 border border-amber-300/60";
-    teks.textContent = `Absen belum dibuka. Baru dibuka pada ${jadwal.tanggal} pukul ${jadwal.mulai}.`;
-  } else {
-    btn.disabled = true;
-    badge.className = "text-[11px] px-3 py-1 rounded-full bg-rose-500/25 text-rose-100 border border-rose-300/60";
-    teks.textContent = `Waktu hadir Pertemuan ${jadwal.pertemuan} sudah ditutup (${jadwal.selesai}).`;
-  }
-}
-
-function submitAbsenSesuaiJadwal() {
-  const jadwal = cariJadwalAktifMahasiswa();
-  if (!jadwal) {
-    Swal.fire("Tidak Ada Jadwal", "Jadwal perkuliahan belum diatur oleh Admin.", "warning");
-    return;
-  }
-  const st = cekStatusJadwalKuliah(jadwal);
-  if (st.status !== "BUKA") {
-    Swal.fire("Di Luar Waktu Kuliah", "Tombol hadir hanya aktif sesuai tanggal & waktu perkuliahan yang diatur Admin.", "error");
-    return;
-  }
-
-  const mk = String(jadwal.kodeMk || "").trim().toUpperCase();
-  const npm = String((typeof currentUser !== "undefined" && currentUser ? currentUser.NPM : "") || "").trim();
-  const pIdx = Math.max(0, Math.min(15, Number(jadwal.pertemuan || 1) - 1));
-
-  if (typeof getAbsensi16Store === "function" && typeof saveAbsensi16Store === "function") {
-    const store = getAbsensi16Store();
-    if (!store[mk]) store[mk] = {};
-    if (!Array.isArray(store[mk][npm])) store[mk][npm] = Array(16).fill("");
-    store[mk][npm][pIdx] = "H";
-    saveAbsensi16Store(store);
-  }
-
-  if (typeof renderAbsensi16Table === "function") renderAbsensi16Table();
-  Swal.fire("Berhasil Hadir!", `Kehadiran (H) tercatat untuk ${mk} Pertemuan ${jadwal.pertemuan}.`, "success");
-}
-
-document.addEventListener("DOMContentLoaded", () => {
-  renderTabelJadwalKuliahAdmin();
-  sinkronTombolAbsenMahasiswa();
-  setInterval(sinkronTombolAbsenMahasiswa, 15000);
-});
 </script>
 </body>
 </html>
